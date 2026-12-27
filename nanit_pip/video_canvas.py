@@ -1,0 +1,466 @@
+"""Video rendering canvas with interactive crib crop selection and Wayland move/resize."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QImage,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PySide6.QtWidgets import QWidget
+
+from .config import CropRect
+
+RESIZE_MARGIN = 10
+HANDLE_RADIUS = 7
+MIN_CROP_NORM = 0.08
+
+
+class VideoCanvas(QWidget):
+    """Renders the live video frame, handles interactive crop editing and Wayland dragging."""
+
+    double_clicked = Signal()
+    context_menu_requested = Signal(QPointF)
+    resize_started = Signal(object)
+    move_started = Signal()
+    pointer_activity = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        self._frame: QImage | None = None
+        self._crop = CropRect()
+        self._draft_crop = CropRect()
+        self._crop_mode = False
+        self._opacity = 1.0
+
+        self._status_text = "Not connected"
+        self._status_is_warning = False
+        self._show_live_badge = False
+
+        # Interactive crop drag state
+        self._drag_mode: str | None = None  # "new", "move", or handle id ("nw","n","ne","e","se","s","sw","w")
+        self._drag_start_img_pt = QPointF()
+        self._drag_start_crop = CropRect()
+
+    # ------------------------------------------------------------------ state
+    def set_frame(self, image: QImage) -> None:
+        self._frame = image
+        self.update()
+
+    def clear_frame(self) -> None:
+        self._frame = None
+        self.update()
+
+    def current_frame_size(self) -> tuple[int, int] | None:
+        if self._frame is None or self._frame.isNull():
+            return None
+        return (self._frame.width(), self._frame.height())
+
+    def set_crop(self, crop: CropRect) -> None:
+        self._crop = crop.clamped(MIN_CROP_NORM)
+        self._draft_crop = CropRect(self._crop.x, self._crop.y, self._crop.w, self._crop.h)
+        self.update()
+
+    def crop(self) -> CropRect:
+        return self._crop
+
+    def draft_crop(self) -> CropRect:
+        return self._draft_crop
+
+    def set_crop_mode(self, enabled: bool) -> None:
+        self._crop_mode = enabled
+        self._drag_mode = None
+        if enabled:
+            self._draft_crop = CropRect(self._crop.x, self._crop.y, self._crop.w, self._crop.h)
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.unsetCursor()
+        self.update()
+
+    def is_crop_mode(self) -> bool:
+        return self._crop_mode
+
+    def reset_draft_crop(self) -> None:
+        self._draft_crop = CropRect(0.0, 0.0, 1.0, 1.0)
+        self.update()
+
+    def set_opacity(self, opacity: float) -> None:
+        self._opacity = max(0.2, min(1.0, float(opacity)))
+        self.update()
+
+    def set_status(self, text: str, *, warning: bool = False, live: bool = False) -> None:
+        self._status_text = text
+        self._status_is_warning = warning
+        self._show_live_badge = live
+        self.update()
+
+    # ------------------------------------------------------------------ geometry helpers
+    def _full_image_target_rect(self) -> QRectF:
+        """Compute the aspect-fitted rect for the full uncropped image inside this widget."""
+        w_rect = QRectF(self.rect())
+        if self._frame is None or self._frame.isNull():
+            return w_rect
+        img_w = float(self._frame.width())
+        img_h = float(self._frame.height())
+        if img_w <= 0 or img_h <= 0 or w_rect.width() <= 0 or w_rect.height() <= 0:
+            return w_rect
+
+        scale = min(w_rect.width() / img_w, w_rect.height() / img_h)
+        dw = img_w * scale
+        dh = img_h * scale
+        dx = w_rect.left() + (w_rect.width() - dw) * 0.5
+        dy = w_rect.top() + (w_rect.height() - dh) * 0.5
+        return QRectF(dx, dy, dw, dh)
+
+    def _crop_to_widget_rect(self, crop: CropRect, img_rect: QRectF) -> QRectF:
+        return QRectF(
+            img_rect.left() + crop.x * img_rect.width(),
+            img_rect.top() + crop.y * img_rect.height(),
+            crop.w * img_rect.width(),
+            crop.h * img_rect.height(),
+        )
+
+    def _widget_to_norm(self, pos: QPointF, img_rect: QRectF) -> QPointF:
+        if img_rect.width() <= 0 or img_rect.height() <= 0:
+            return QPointF(0.0, 0.0)
+        nx = (pos.x() - img_rect.left()) / img_rect.width()
+        ny = (pos.y() - img_rect.top()) / img_rect.height()
+        return QPointF(max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny)))
+
+    def _handle_points(self, rect: QRectF) -> dict[str, QPointF]:
+        cx = rect.center().x()
+        cy = rect.center().y()
+        return {
+            "nw": rect.topLeft(),
+            "n": QPointF(cx, rect.top()),
+            "ne": rect.topRight(),
+            "e": QPointF(rect.right(), cy),
+            "se": rect.bottomRight(),
+            "s": QPointF(cx, rect.bottom()),
+            "sw": rect.bottomLeft(),
+            "w": QPointF(rect.left(), cy),
+        }
+
+    def _hit_test_crop(self, pos: QPointF) -> str | None:
+        img_rect = self._full_image_target_rect()
+        sel = self._crop_to_widget_rect(self._draft_crop, img_rect)
+        for name, pt in self._handle_points(sel).items():
+            if (pos - pt).manhattanLength() <= HANDLE_RADIUS * 2.2:
+                return name
+        if sel.contains(pos):
+            return "move"
+        return "new"
+
+    def _resize_edges_at(self, pos: QPointF) -> Qt.Edge:
+        edges = Qt.Edge(0)
+        if pos.x() <= RESIZE_MARGIN:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= self.width() - RESIZE_MARGIN:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() <= RESIZE_MARGIN:
+            edges |= Qt.Edge.TopEdge
+        elif pos.y() >= self.height() - RESIZE_MARGIN:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def _cursor_for_edges(self, edges: Qt.Edge) -> Qt.CursorShape:
+        left = bool(edges & Qt.Edge.LeftEdge)
+        right = bool(edges & Qt.Edge.RightEdge)
+        top = bool(edges & Qt.Edge.TopEdge)
+        bottom = bool(edges & Qt.Edge.BottomEdge)
+        if (left and top) or (right and bottom):
+            return Qt.CursorShape.SizeFDiagCursor
+        if (right and top) or (left and bottom):
+            return Qt.CursorShape.SizeBDiagCursor
+        if left or right:
+            return Qt.CursorShape.SizeHorCursor
+        if top or bottom:
+            return Qt.CursorShape.SizeVerCursor
+        return Qt.CursorShape.OpenHandCursor
+
+    def _cursor_for_handle(self, mode: str | None) -> Qt.CursorShape:
+        mapping = {
+            "nw": Qt.CursorShape.SizeFDiagCursor,
+            "se": Qt.CursorShape.SizeFDiagCursor,
+            "ne": Qt.CursorShape.SizeBDiagCursor,
+            "sw": Qt.CursorShape.SizeBDiagCursor,
+            "n": Qt.CursorShape.SizeVerCursor,
+            "s": Qt.CursorShape.SizeVerCursor,
+            "e": Qt.CursorShape.SizeHorCursor,
+            "w": Qt.CursorShape.SizeHorCursor,
+            "move": Qt.CursorShape.SizeAllCursor,
+            "new": Qt.CursorShape.CrossCursor,
+        }
+        return mapping.get(mode or "new", Qt.CursorShape.CrossCursor)
+
+    # ------------------------------------------------------------------ painting
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        w_rect = QRectF(self.rect())
+
+        # Clear backing store to transparent so KWin native blur shows cleanly through alpha
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        p.fillRect(w_rect, Qt.GlobalColor.transparent)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        if self._frame is not None and not self._frame.isNull():
+            if self._crop_mode:
+                p.setOpacity(1.0)
+                p.fillRect(w_rect, QColor(12, 14, 18))
+                self._paint_crop_mode(p)
+            else:
+                self._paint_normal_mode(p, w_rect)
+        else:
+            p.setOpacity(self._opacity)
+            p.fillRect(w_rect, QColor(12, 14, 18))
+            p.setOpacity(1.0)
+            self._paint_placeholder(p, w_rect)
+
+        p.setOpacity(1.0)
+        if not self._crop_mode:
+            self._paint_status_badge(p, w_rect)
+
+        # Subtle crisp outer border so floating window is always legible over dark apps
+        p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(w_rect.adjusted(0.5, 0.5, -0.5, -0.5))
+        p.end()
+
+    def _paint_normal_mode(self, p: QPainter, w_rect: QRectF) -> None:
+        assert self._frame is not None
+        iw = float(self._frame.width())
+        ih = float(self._frame.height())
+        src = QRectF(
+            self._crop.x * iw,
+            self._crop.y * ih,
+            self._crop.w * iw,
+            self._crop.h * ih,
+        )
+        # Aspect-preserving fit of the cropped region into the PiP window
+        if src.width() <= 0 or src.height() <= 0:
+            return
+        scale = min(w_rect.width() / src.width(), w_rect.height() / src.height())
+        dw = src.width() * scale
+        dh = src.height() * scale
+        dst = QRectF(
+            w_rect.left() + (w_rect.width() - dw) * 0.5,
+            w_rect.top() + (w_rect.height() - dh) * 0.5,
+            dw,
+            dh,
+        )
+        p.setOpacity(self._opacity)
+        # Fill any letterbox margins without double-blending behind the video rect
+        if dst.width() < w_rect.width() - 0.5 or dst.height() < w_rect.height() - 0.5:
+            bg_path = QPainterPath()
+            bg_path.addRect(w_rect)
+            vid_path = QPainterPath()
+            vid_path.addRect(dst)
+            p.fillPath(bg_path.subtracted(vid_path), QColor(12, 14, 18))
+        p.drawImage(dst, self._frame, src)
+
+    def _paint_crop_mode(self, p: QPainter) -> None:
+        assert self._frame is not None
+        img_rect = self._full_image_target_rect()
+        p.drawImage(img_rect, self._frame, QRectF(0, 0, self._frame.width(), self._frame.height()))
+
+        sel = self._crop_to_widget_rect(self._draft_crop, img_rect)
+
+        # Dim everything outside the selected crib rectangle
+        overlay = QPainterPath()
+        overlay.addRect(QRectF(self.rect()))
+        hole = QPainterPath()
+        hole.addRect(sel)
+        p.fillPath(overlay.subtracted(hole), QColor(0, 0, 0, 155))
+
+        # Rule-of-thirds guides inside selection
+        p.setPen(QPen(QColor(255, 255, 255, 70), 1, Qt.PenStyle.DashLine))
+        for frac in (1.0 / 3.0, 2.0 / 3.0):
+            gx = sel.left() + sel.width() * frac
+            gy = sel.top() + sel.height() * frac
+            p.drawLine(QPointF(gx, sel.top()), QPointF(gx, sel.bottom()))
+            p.drawLine(QPointF(sel.left(), gy), QPointF(sel.right(), gy))
+
+        # Bright cyan border around crop box
+        p.setPen(QPen(QColor(56, 189, 248), 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(sel)
+
+        # Drag handles
+        p.setPen(QPen(QColor(15, 23, 42), 1.5))
+        p.setBrush(QColor(56, 189, 248))
+        for pt in self._handle_points(sel).values():
+            p.drawEllipse(pt, HANDLE_RADIUS - 1.5, HANDLE_RADIUS - 1.5)
+
+        # Top helper hint
+        hint = "Drag to select the crib area  •  Click Apply when ready"
+        font = QFont()
+        font.setPointSize(9)
+        font.setBold(True)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(hint) + 22
+        th = fm.height() + 10
+        pill = QRectF((self.width() - tw) * 0.5, 10, tw, th)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(15, 23, 42, 210))
+        p.drawRoundedRect(pill, 6, 6)
+        p.setPen(QColor(226, 232, 240))
+        p.drawText(pill, Qt.AlignmentFlag.AlignCenter, hint)
+
+    def _paint_placeholder(self, p: QPainter, w_rect: QRectF) -> None:
+        font = QFont()
+        font.setPointSize(10)
+        p.setFont(font)
+        p.setPen(QColor(175, 185, 200))
+        p.drawText(
+            w_rect.adjusted(18, 18, -18, -18),
+            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+            self._status_text or "Configure stream URL in Settings",
+        )
+
+    def _paint_status_badge(self, p: QPainter, w_rect: QRectF) -> None:
+        if self._status_is_warning and self._status_text:
+            font = QFont()
+            font.setPointSize(9)
+            font.setBold(True)
+            p.setFont(font)
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(self._status_text) + 24
+            th = fm.height() + 10
+            pill = QRectF(10, 10, min(tw, w_rect.width() - 20), th)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(185, 28, 28, 220))
+            p.drawRoundedRect(pill, 6, 6)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._status_text)
+        elif self._show_live_badge:
+            # Tiny unobtrusive green dot in top-left corner to indicate live frames
+            p.setPen(QPen(QColor(0, 0, 0, 140), 1))
+            p.setBrush(QColor(34, 197, 94, 215))
+            p.drawEllipse(QPointF(14, 14), 4.0, 4.0)
+
+    # ------------------------------------------------------------------ mouse events
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        pos = event.position()
+        if event.button() == Qt.MouseButton.RightButton:
+            self.context_menu_requested.emit(event.globalPosition())
+            event.accept()
+            return
+
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        if self._crop_mode:
+            img_rect = self._full_image_target_rect()
+            self._drag_mode = self._hit_test_crop(pos)
+            self._drag_start_img_pt = self._widget_to_norm(pos, img_rect)
+            self._drag_start_crop = CropRect(
+                self._draft_crop.x,
+                self._draft_crop.y,
+                self._draft_crop.w,
+                self._draft_crop.h,
+            )
+            if self._drag_mode == "new":
+                self._draft_crop = CropRect(
+                    self._drag_start_img_pt.x(),
+                    self._drag_start_img_pt.y(),
+                    MIN_CROP_NORM,
+                    MIN_CROP_NORM,
+                ).clamped(MIN_CROP_NORM)
+                self.update()
+            event.accept()
+            return
+
+        # Normal PiP mode: native Wayland compositor resize/move
+        win = self.window().windowHandle()
+        if win is not None:
+            edges = self._resize_edges_at(pos)
+            if edges != Qt.Edge(0):
+                self.resize_started.emit(edges)
+                win.startSystemResize(edges)
+            else:
+                self.move_started.emit()
+                win.startSystemMove()
+            event.accept()
+            return
+
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        pos = event.position()
+        if self._crop_mode:
+            if self._drag_mode is None:
+                mode = self._hit_test_crop(pos)
+                self.setCursor(QCursor(self._cursor_for_handle(mode)))
+                return
+
+            img_rect = self._full_image_target_rect()
+            cur = self._widget_to_norm(pos, img_rect)
+            s = self._drag_start_crop
+            dx = cur.x() - self._drag_start_img_pt.x()
+            dy = cur.y() - self._drag_start_img_pt.y()
+
+            if self._drag_mode == "new":
+                x1 = min(self._drag_start_img_pt.x(), cur.x())
+                y1 = min(self._drag_start_img_pt.y(), cur.y())
+                x2 = max(self._drag_start_img_pt.x(), cur.x())
+                y2 = max(self._drag_start_img_pt.y(), cur.y())
+                self._draft_crop = CropRect(
+                    x1, y1, max(MIN_CROP_NORM, x2 - x1), max(MIN_CROP_NORM, y2 - y1)
+                ).clamped(MIN_CROP_NORM)
+            elif self._drag_mode == "move":
+                nx = max(0.0, min(1.0 - s.w, s.x + dx))
+                ny = max(0.0, min(1.0 - s.h, s.y + dy))
+                self._draft_crop = CropRect(nx, ny, s.w, s.h).clamped(MIN_CROP_NORM)
+            else:
+                left = s.x
+                top = s.y
+                right = s.x + s.w
+                bottom = s.y + s.h
+                if "w" in self._drag_mode:
+                    left = max(0.0, min(right - MIN_CROP_NORM, s.x + dx))
+                if "e" in self._drag_mode:
+                    right = min(1.0, max(left + MIN_CROP_NORM, s.x + s.w + dx))
+                if "n" in self._drag_mode:
+                    top = max(0.0, min(bottom - MIN_CROP_NORM, s.y + dy))
+                if "s" in self._drag_mode:
+                    bottom = min(1.0, max(top + MIN_CROP_NORM, s.y + s.h + dy))
+                self._draft_crop = CropRect(
+                    left, top, right - left, bottom - top
+                ).clamped(MIN_CROP_NORM)
+
+            self.update()
+            event.accept()
+            return
+
+        edges = self._resize_edges_at(pos)
+        self.setCursor(QCursor(self._cursor_for_edges(edges)))
+        self.pointer_activity.emit()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._crop_mode and self._drag_mode is not None:
+            self._drag_mode = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if not self._crop_mode and event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)

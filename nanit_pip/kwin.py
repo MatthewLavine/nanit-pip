@@ -1,0 +1,415 @@
+"""KDE Plasma 6 Wayland window controls via KWin D-Bus scripting.
+
+On Wayland, clients cannot set Always-on-Top (keepAbove), On-All-Desktops, or
+Skip-Taskbar directly through Qt window flags. KWin 6 exposes a D-Bus scripting
+API (`org.kde.KWin /Scripting`) that lets us toggle these properties live on our
+own window with zero flicker.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import tempfile
+import uuid
+from dataclasses import dataclass
+
+import shiboken6
+from PySide6.QtCore import ClassInfo, QObject, QTimer, Signal, Slot
+from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+from PySide6.QtGui import QRegion, QWindow
+
+DBUS_POS_PATH = "/NanitPip/Position"
+DBUS_POS_INTERFACE = "io.github.nanit_pip.Position"
+
+
+@ClassInfo({"D-Bus Interface": DBUS_POS_INTERFACE})
+class KWinPositionReceiver(QObject):
+    """Receives window (x, y) coordinates pushed back from KWin via callDBus."""
+
+    position_received = Signal(int, int)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._registered = False
+        bus = QDBusConnection.sessionBus()
+        if bus.isConnected():
+            self._registered = bus.registerObject(
+                DBUS_POS_PATH,
+                self,
+                QDBusConnection.RegisterOption.ExportAllSlots,
+            )
+
+    @property
+    def service_name(self) -> str:
+        bus = QDBusConnection.sessionBus()
+        return bus.baseService() if (self._registered and bus.isConnected()) else ""
+
+    @Slot(str)
+    def reportPosition(self, coords: str) -> None:  # noqa: N802
+        parts = coords.split(",")
+        if len(parts) != 2:
+            return
+        try:
+            x = int(round(float(parts[0].strip())))
+            y = int(round(float(parts[1].strip())))
+        except ValueError:
+            return
+        self.position_received.emit(x, y)
+
+
+_BLUR_FN = None
+_BLUR_LOADED = False
+
+
+def _load_blur_fn():
+    global _BLUR_FN, _BLUR_LOADED
+    if _BLUR_LOADED:
+        return _BLUR_FN
+    _BLUR_LOADED = True
+    try:
+        lib = ctypes.CDLL("libKF6WindowSystem.so.6")
+        fn = lib._ZN14KWindowEffects16enableBlurBehindEP7QWindowbRK7QRegion
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_void_p]
+        fn.restype = None
+        _BLUR_FN = fn
+    except (OSError, AttributeError):
+        _BLUR_FN = None
+    return _BLUR_FN
+
+
+def set_blur_behind(window: QWindow | None, enabled: bool) -> bool:
+    """Enable or disable KDE KWin native blur behind a translucent QWindow."""
+    if window is None:
+        return False
+    fn = _load_blur_fn()
+    if fn is None:
+        return False
+    try:
+        region = QRegion()
+        win_ptr = shiboken6.getCppPointer(window)[0]
+        reg_ptr = shiboken6.getCppPointer(region)[0]
+        fn(win_ptr, bool(enabled), reg_ptr)
+        return True
+    except Exception:
+        return False
+
+
+@dataclass
+class KWinResult:
+    ok: bool
+    message: str = ""
+
+
+def _build_kwin_js(
+    *,
+    resource_class: str,
+    window_title: str,
+    keep_above: bool | None = None,
+    on_all_desktops: bool | None = None,
+    skip_taskbar: bool | None = None,
+    opacity: float | None = None,
+    position: tuple[int, int] | None = None,
+    report_to_service: str | None = None,
+) -> str:
+    cls_js = json.dumps(resource_class.lower())
+    title_js = json.dumps(window_title)
+
+    assignments: list[str] = []
+    if keep_above is not None:
+        assignments.append(f"w.keepAbove = {'true' if keep_above else 'false'};")
+    if on_all_desktops is not None:
+        assignments.append(
+            f"w.onAllDesktops = {'true' if on_all_desktops else 'false'};"
+        )
+    if skip_taskbar is not None:
+        assignments.append(f"w.skipTaskbar = {'true' if skip_taskbar else 'false'};")
+    if opacity is not None:
+        clamped = max(0.2, min(1.0, float(opacity)))
+        assignments.append(f"w.opacity = {clamped:.3f};")
+    if position is not None:
+        px, py = int(position[0]), int(position[1])
+        assignments.append(
+            f"""const geo = Object.assign({{}}, w.frameGeometry);
+            const vs = workspace.virtualScreenGeometry;
+            let nx = {px};
+            let ny = {py};
+            if (vs && vs.width > 0 && vs.height > 0) {{
+                nx = Math.max(vs.x, Math.min(vs.x + vs.width - geo.width, nx));
+                ny = Math.max(vs.y, Math.min(vs.y + vs.height - geo.height, ny));
+            }}
+            geo.x = nx;
+            geo.y = ny;
+            w.frameGeometry = geo;"""
+        )
+    if report_to_service:
+        svc_js = json.dumps(report_to_service)
+        path_js = json.dumps(DBUS_POS_PATH)
+        iface_js = json.dumps(DBUS_POS_INTERFACE)
+        assignments.append(
+            f"""callDBus({svc_js}, {path_js}, {iface_js}, "reportPosition",
+                String(Math.round(w.frameGeometry.x)) + "," + String(Math.round(w.frameGeometry.y)));"""
+        )
+
+    body = "\n            ".join(assignments)
+    return f"""(function() {{
+    const targetClass = {cls_js};
+    const targetTitle = {title_js};
+    const windows = workspace.windowList();
+    for (let i = 0; i < windows.length; i++) {{
+        const w = windows[i];
+        const rc = String(w.resourceClass || "").toLowerCase();
+        const cap = String(w.caption || "");
+        const isMain = cap === targetTitle && !w.dialog;
+        if (isMain && (rc === targetClass || rc === "" || rc.indexOf("python") === 0)) {{
+            {body}
+        }}
+    }}
+}})();
+"""
+
+
+def is_kwin_available() -> bool:
+    bus = QDBusConnection.sessionBus()
+    if not bus.isConnected():
+        return False
+    iface = QDBusInterface(
+        "org.kde.KWin",
+        "/Scripting",
+        "org.kde.kwin.Scripting",
+        bus,
+    )
+    return iface.isValid()
+
+
+def _run_kwin_js(js_code: str, *, defer_unload_ms: int = 0) -> KWinResult:
+    bus = QDBusConnection.sessionBus()
+    if not bus.isConnected():
+        return KWinResult(False, "Session D-Bus is not connected")
+
+    scripting = QDBusInterface(
+        "org.kde.KWin",
+        "/Scripting",
+        "org.kde.kwin.Scripting",
+        bus,
+    )
+    if not scripting.isValid():
+        return KWinResult(False, "KWin /Scripting D-Bus interface unavailable")
+
+    plugin_name = f"nanit_pip_{uuid.uuid4().hex[:10]}"
+    fd, tmp_path = tempfile.mkstemp(prefix="nanit_pip_kwin_", suffix=".js")
+    cleanup_deferred = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(js_code)
+
+        reply = scripting.call("loadScript", tmp_path, plugin_name)
+        if reply.type() == QDBusMessage.MessageType.ErrorMessage:
+            return KWinResult(False, f"loadScript failed: {reply.errorMessage()}")
+
+        args = reply.arguments()
+        if not args:
+            return KWinResult(False, "loadScript returned no script ID")
+
+        script_id = int(args[0])
+        if script_id < 0:
+            return KWinResult(False, f"loadScript returned invalid ID {script_id}")
+
+        script_obj = QDBusInterface(
+            "org.kde.KWin",
+            f"/Scripting/Script{script_id}",
+            "org.kde.kwin.Script",
+            bus,
+        )
+        if script_obj.isValid():
+            run_reply = script_obj.call("run")
+            if run_reply.type() == QDBusMessage.MessageType.ErrorMessage:
+                scripting.call("unloadScript", plugin_name)
+                return KWinResult(
+                    False, f"Script.run failed: {run_reply.errorMessage()}"
+                )
+        else:
+            # Fallback for KWin builds where Scripting.start runs queued scripts
+            scripting.call("start")
+
+        if defer_unload_ms > 0:
+            cleanup_deferred = True
+
+            def _finish_cleanup() -> None:
+                try:
+                    iface = QDBusInterface(
+                        "org.kde.KWin",
+                        "/Scripting",
+                        "org.kde.kwin.Scripting",
+                        QDBusConnection.sessionBus(),
+                    )
+                    if iface.isValid():
+                        iface.call("unloadScript", plugin_name)
+                finally:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+            QTimer.singleShot(defer_unload_ms, _finish_cleanup)
+        else:
+            scripting.call("unloadScript", plugin_name)
+
+        return KWinResult(True, "Applied via KWin D-Bus")
+    finally:
+        if not cleanup_deferred:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def apply_window_state(
+    *,
+    resource_class: str,
+    window_title: str,
+    keep_above: bool | None = None,
+    on_all_desktops: bool | None = None,
+    skip_taskbar: bool | None = None,
+    opacity: float | None = None,
+    position: tuple[int, int] | None = None,
+) -> KWinResult:
+    """Apply KWin 6 window properties to the matching window via D-Bus."""
+    js_code = _build_kwin_js(
+        resource_class=resource_class,
+        window_title=window_title,
+        keep_above=keep_above,
+        on_all_desktops=on_all_desktops,
+        skip_taskbar=skip_taskbar,
+        opacity=opacity,
+        position=position,
+    )
+    return _run_kwin_js(js_code)
+
+
+def _build_arm_placement_js(
+    *,
+    resource_class: str,
+    window_title: str,
+    keep_above: bool | None = None,
+    on_all_desktops: bool | None = None,
+    skip_taskbar: bool | None = None,
+    opacity: float | None = None,
+    position: tuple[int, int] | None = None,
+    fallback_size: tuple[int, int] | None = None,
+) -> str:
+    cls_js = json.dumps(resource_class.lower())
+    title_js = json.dumps(window_title)
+
+    assignments: list[str] = []
+    if keep_above is not None:
+        assignments.append(f"w.keepAbove = {'true' if keep_above else 'false'};")
+    if on_all_desktops is not None:
+        assignments.append(
+            f"w.onAllDesktops = {'true' if on_all_desktops else 'false'};"
+        )
+    if skip_taskbar is not None:
+        assignments.append(f"w.skipTaskbar = {'true' if skip_taskbar else 'false'};")
+    if opacity is not None:
+        clamped = max(0.2, min(1.0, float(opacity)))
+        assignments.append(f"w.opacity = {clamped:.3f};")
+    if position is not None:
+        px, py = int(position[0]), int(position[1])
+        fw = int(fallback_size[0]) if fallback_size else 440
+        fh = int(fallback_size[1]) if fallback_size else 280
+        assignments.append(
+            f"""const geo = Object.assign({{}}, w.frameGeometry);
+            const vs = workspace.virtualScreenGeometry;
+            const gw = geo.width > 0 ? geo.width : {fw};
+            const gh = geo.height > 0 ? geo.height : {fh};
+            let nx = {px};
+            let ny = {py};
+            if (vs && vs.width > 0 && vs.height > 0) {{
+                nx = Math.max(vs.x, Math.min(vs.x + vs.width - gw, nx));
+                ny = Math.max(vs.y, Math.min(vs.y + vs.height - gh, ny));
+            }}
+            geo.x = nx;
+            geo.y = ny;
+            geo.width = gw;
+            geo.height = gh;
+            w.frameGeometry = geo;"""
+        )
+
+    body = "\n            ".join(assignments)
+    return f"""(function() {{
+    const targetClass = {cls_js};
+    const targetTitle = {title_js};
+    let applied = false;
+
+    function matches(w) {{
+        if (!w || w.dialog) return false;
+        const rc = String(w.resourceClass || "").toLowerCase();
+        const cap = String(w.caption || "");
+        if (cap === targetTitle && (rc === targetClass || rc === "" || rc.indexOf("python") === 0)) {{
+            return true;
+        }}
+        return rc === targetClass && cap === "";
+    }}
+
+    function tryApply(w) {{
+        if (applied || !matches(w)) return;
+        applied = true;
+        {body}
+    }}
+
+    // Catch window right as KWin maps it (before first frame is composited)
+    workspace.windowAdded.connect(function(w) {{
+        tryApply(w);
+        if (!applied && w && !w.dialog) {{
+            w.captionChanged.connect(function() {{
+                tryApply(w);
+            }});
+        }}
+    }});
+}})();
+"""
+
+
+def arm_window_placement(
+    *,
+    resource_class: str,
+    window_title: str,
+    keep_above: bool | None = None,
+    on_all_desktops: bool | None = None,
+    skip_taskbar: bool | None = None,
+    opacity: float | None = None,
+    position: tuple[int, int] | None = None,
+    fallback_size: tuple[int, int] | None = None,
+    ttl_ms: int = 2000,
+) -> KWinResult:
+    """Arm a one-shot KWin windowAdded hook BEFORE mapping the window so it opens directly at pos."""
+    js_code = _build_arm_placement_js(
+        resource_class=resource_class,
+        window_title=window_title,
+        keep_above=keep_above,
+        on_all_desktops=on_all_desktops,
+        skip_taskbar=skip_taskbar,
+        opacity=opacity,
+        position=position,
+        fallback_size=fallback_size,
+    )
+    return _run_kwin_js(js_code, defer_unload_ms=ttl_ms)
+
+
+def request_window_position(
+    *,
+    resource_class: str,
+    window_title: str,
+    receiver: KWinPositionReceiver,
+) -> KWinResult:
+    """Ask KWin 6 to report the window's current global (x, y) via callDBus."""
+    service = receiver.service_name
+    if not service:
+        return KWinResult(False, "Position D-Bus receiver is not registered")
+    js_code = _build_kwin_js(
+        resource_class=resource_class,
+        window_title=window_title,
+        report_to_service=service,
+    )
+    return _run_kwin_js(js_code, defer_unload_ms=250)

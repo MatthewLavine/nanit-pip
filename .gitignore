@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+
+# Docker runtime secrets & session data
+docker/.env
+docker/data/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*~

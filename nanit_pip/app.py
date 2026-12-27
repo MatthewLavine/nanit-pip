@@ -1,0 +1,1031 @@
+"""Main floating Picture-in-Picture application for Nanit on KDE Plasma 6 Wayland."""
+
+from __future__ import annotations
+
+import math
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtMultimedia import (
+    QAudioOutput,
+    QMediaPlayer,
+    QPlaybackOptions,
+    QVideoFrame,
+    QVideoSink,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QMenu,
+    QPushButton,
+    QSlider,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import APP_ID, APP_NAME
+from .config import AppConfig, CropRect
+from .demo import render_demo_frame
+from .kwin import (
+    KWinPositionReceiver,
+    apply_window_state,
+    arm_window_placement,
+    is_kwin_available,
+    request_window_position,
+    set_blur_behind,
+)
+from .settings_dialog import SettingsDialog
+from .video_canvas import VideoCanvas
+
+HUD_STYLE = """
+QFrame#HudBar {
+    background-color: rgba(15, 23, 42, 215);
+    border: 1px solid rgba(148, 163, 184, 75);
+    border-radius: 10px;
+}
+QPushButton {
+    background-color: rgba(30, 41, 59, 190);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 60);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QPushButton:hover {
+    background-color: rgba(51, 65, 85, 230);
+    border-color: rgba(148, 163, 184, 140);
+}
+QPushButton:checked {
+    background-color: rgba(14, 165, 233, 210);
+    color: #ffffff;
+    border-color: rgba(125, 211, 252, 230);
+}
+QPushButton#PrimaryBtn {
+    background-color: rgba(14, 165, 233, 225);
+    color: #ffffff;
+    border-color: rgba(125, 211, 252, 220);
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: rgba(2, 132, 199, 240);
+}
+QPushButton#CloseBtn:hover {
+    background-color: rgba(220, 38, 38, 220);
+    border-color: rgba(248, 113, 113, 220);
+}
+QSlider::groove:horizontal {
+    height: 4px;
+    background: rgba(148, 163, 184, 80);
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #38bdf8;
+    width: 11px;
+    margin: -4px 0;
+    border-radius: 5px;
+}
+"""
+
+
+def load_app_icon() -> QIcon:
+    asset_svg = Path(__file__).resolve().parent.parent / "assets" / f"{APP_ID}.svg"
+    if asset_svg.exists():
+        icon = QIcon(str(asset_svg))
+        if not icon.isNull():
+            return icon
+    # Fallback programmatic icon
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setBrush(QColor(14, 165, 233))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
+    p.setBrush(QColor(255, 255, 255))
+    p.drawEllipse(18, 18, 28, 28)
+    p.setBrush(QColor(15, 23, 42))
+    p.drawEllipse(25, 25, 14, 14)
+    p.end()
+    return QIcon(pm)
+
+
+class NanitPipWindow(QWidget):
+    def __init__(self, config: AppConfig) -> None:
+        super().__init__()
+        self._config = config
+        self._kwin_available = is_kwin_available()
+        self._last_frame_at: float = 0.0
+        self._stream_started_at: float = 0.0
+        self._reconnect_attempt: int = 0
+        self._has_received_frame = False
+        self._pre_crop_size: tuple[int, int] | None = None
+        self._snapping_aspect = False
+        self._last_settled_size: tuple[int, int] = (
+            self._config.window_width,
+            self._config.window_height,
+        )
+        self._last_resize_edges: Qt.Edge | None = None
+        self._did_initial_aspect_snap = False
+        self._awaiting_move_finish = False
+        self._pending_position_restore = True
+        self._armed_initial_placement = False
+        self._quitting = False
+
+        self._pos_receiver = KWinPositionReceiver(self)
+        self._pos_receiver.position_received.connect(self._on_kwin_position_received)
+
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(load_app_icon())
+        self.setMinimumSize(200, 140)
+        self.resize(self._config.window_width, self._config.window_height)
+        self.setMouseTracking(True)
+
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window
+        if not self._kwin_available and self._config.always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        # Layout & VideoCanvas
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self._canvas = VideoCanvas(self)
+        self._canvas.set_crop(self._config.crop)
+        self._canvas.double_clicked.connect(self._toggle_always_on_top)
+        self._canvas.context_menu_requested.connect(self._show_context_menu)
+        self._canvas.resize_started.connect(self._on_canvas_resize_started)
+        self._canvas.move_started.connect(self._on_canvas_move_started)
+        self._canvas.pointer_activity.connect(self._on_canvas_pointer_activity)
+        root.addWidget(self._canvas)
+
+        # Hover HUD overlay (normal mode)
+        self._hud = self._build_normal_hud()
+        self._hud.hide()
+
+        # Crop HUD overlay (crop mode)
+        self._crop_hud = self._build_crop_hud()
+        self._crop_hud.hide()
+
+        # HUD auto-hide timer
+        self._hud_hide_timer = QTimer(self)
+        self._hud_hide_timer.setSingleShot(True)
+        self._hud_hide_timer.timeout.connect(self._maybe_hide_hud)
+
+        # Debounced resize persistence & aspect-ratio snap timers
+        self._resize_save_timer = QTimer(self)
+        self._resize_save_timer.setSingleShot(True)
+        self._resize_save_timer.timeout.connect(self._persist_window_size)
+
+        self._aspect_snap_timer = QTimer(self)
+        self._aspect_snap_timer.setSingleShot(True)
+        self._aspect_snap_timer.timeout.connect(self._snap_window_to_aspect)
+
+        self._pos_query_timer = QTimer(self)
+        self._pos_query_timer.setSingleShot(True)
+        self._pos_query_timer.timeout.connect(self._capture_window_position)
+
+        # Media player & audio
+        self._audio = QAudioOutput(self)
+        self._audio.setMuted(self._config.muted)
+        self._audio.setVolume(self._config.volume)
+
+        self._sink = QVideoSink(self)
+        self._sink.videoFrameChanged.connect(self._on_video_frame)
+
+        self._player = QMediaPlayer(self)
+        self._player.setAudioOutput(self._audio)
+        self._player.setVideoSink(self._sink)
+        self._apply_playback_options(fast_probe=True)
+        self._player.errorOccurred.connect(self._on_player_error)
+        self._player.mediaStatusChanged.connect(self._on_media_status)
+
+        # Reconnect timer & stale-frame watchdog
+        self._reconnect_timer = QTimer(self)
+        self._reconnect_timer.setSingleShot(True)
+        self._reconnect_timer.timeout.connect(self._connect_stream)
+
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.setInterval(1000)
+        self._watchdog_timer.timeout.connect(self._on_watchdog_tick)
+        self._watchdog_timer.start()
+
+        # Demo feed timer
+        self._demo_timer = QTimer(self)
+        self._demo_timer.setInterval(66)  # ~15 fps
+        self._demo_timer.timeout.connect(self._on_demo_tick)
+
+        # System tray icon
+        self._tray: QSystemTrayIcon | None = None
+        self._setup_tray()
+        self._setup_shortcuts()
+        self._sync_controls_from_config()
+
+        # Start playback
+        self.start_feed()
+
+    # ------------------------------------------------------------------ UI builders
+    def _build_normal_hud(self) -> QFrame:
+        bar = QFrame(self)
+        bar.setObjectName("HudBar")
+        bar.setStyleSheet(HUD_STYLE)
+        bar.setMouseTracking(True)
+
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(5)
+
+        self._pin_btn = QPushButton("On Top")
+        self._pin_btn.setCheckable(True)
+        self._pin_btn.setToolTip("Display over other windows (T)")
+        self._pin_btn.clicked.connect(self._on_pin_clicked)
+        lay.addWidget(self._pin_btn)
+
+        self._crop_btn = QPushButton("Crop")
+        self._crop_btn.setToolTip("Select crib crop region (C)")
+        self._crop_btn.clicked.connect(self._enter_crop_mode)
+        lay.addWidget(self._crop_btn)
+
+        self._mute_btn = QPushButton("Muted")
+        self._mute_btn.setCheckable(True)
+        self._mute_btn.setToolTip("Mute / Unmute audio (M)")
+        self._mute_btn.clicked.connect(self._on_mute_clicked)
+        lay.addWidget(self._mute_btn)
+
+        self._vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self._vol_slider.setRange(0, 100)
+        self._vol_slider.setFixedWidth(56)
+        self._vol_slider.setToolTip("Volume")
+        self._vol_slider.valueChanged.connect(self._on_volume_changed)
+        lay.addWidget(self._vol_slider)
+
+        self._reconnect_btn = QPushButton("↻")
+        self._reconnect_btn.setToolTip("Reconnect stream (R)")
+        self._reconnect_btn.setFixedWidth(28)
+        self._reconnect_btn.clicked.connect(self._manual_reconnect)
+        lay.addWidget(self._reconnect_btn)
+
+        self._settings_btn = QPushButton("⚙")
+        self._settings_btn.setToolTip("Settings (S)")
+        self._settings_btn.setFixedWidth(28)
+        self._settings_btn.clicked.connect(self.open_settings)
+        lay.addWidget(self._settings_btn)
+
+        self._hide_btn = QPushButton("—")
+        self._hide_btn.setToolTip("Hide to system tray")
+        self._hide_btn.setFixedWidth(28)
+        self._hide_btn.clicked.connect(self._hide_to_tray)
+        lay.addWidget(self._hide_btn)
+
+        self._close_btn = QPushButton("✕")
+        self._close_btn.setObjectName("CloseBtn")
+        self._close_btn.setToolTip("Quit Nanit PiP (Q)")
+        self._close_btn.setFixedWidth(28)
+        self._close_btn.clicked.connect(self._quit_app)
+        lay.addWidget(self._close_btn)
+
+        return bar
+
+    def _build_crop_hud(self) -> QFrame:
+        bar = QFrame(self)
+        bar.setObjectName("HudBar")
+        bar.setStyleSheet(HUD_STYLE)
+
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(6)
+
+        apply_btn = QPushButton("Apply Crop")
+        apply_btn.setObjectName("PrimaryBtn")
+        apply_btn.clicked.connect(self._apply_crop)
+        lay.addWidget(apply_btn)
+
+        reset_btn = QPushButton("Full Frame")
+        reset_btn.clicked.connect(self._canvas.reset_draft_crop)
+        lay.addWidget(reset_btn)
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self._cancel_crop_mode)
+        lay.addWidget(cancel_btn)
+
+        return bar
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(load_app_icon(), self)
+        tray.setToolTip(APP_NAME)
+        tray.activated.connect(self._on_tray_activated)
+
+        menu = QMenu()
+        self._act_show_hide = QAction("Hide PiP Window", self)
+        self._act_show_hide.triggered.connect(self._toggle_visibility)
+        menu.addAction(self._act_show_hide)
+
+        menu.addSeparator()
+
+        self._act_on_top = QAction("Display Over Other Windows", self)
+        self._act_on_top.setCheckable(True)
+        self._act_on_top.triggered.connect(self._set_always_on_top)
+        menu.addAction(self._act_on_top)
+
+        self._act_all_desktops = QAction("Show on All Desktops", self)
+        self._act_all_desktops.setCheckable(True)
+        self._act_all_desktops.triggered.connect(self._set_on_all_desktops)
+        menu.addAction(self._act_all_desktops)
+
+        self._act_crop = QAction("Crop to Crib...", self)
+        self._act_crop.triggered.connect(self._enter_crop_mode_from_tray)
+        menu.addAction(self._act_crop)
+
+        self._act_mute = QAction("Mute Audio", self)
+        self._act_mute.setCheckable(True)
+        self._act_mute.triggered.connect(self._set_muted)
+        menu.addAction(self._act_mute)
+
+        menu.addSeparator()
+
+        act_reconnect = QAction("Reconnect Stream", self)
+        act_reconnect.triggered.connect(self._manual_reconnect)
+        menu.addAction(act_reconnect)
+
+        act_settings = QAction("Settings...", self)
+        act_settings.triggered.connect(self.open_settings)
+        menu.addAction(act_settings)
+
+        menu.addSeparator()
+
+        act_quit = QAction("Quit", self)
+        act_quit.triggered.connect(self._quit_app)
+        menu.addAction(act_quit)
+
+        tray.setContextMenu(menu)
+        tray.show()
+        self._tray = tray
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence("T"), self, activated=self._toggle_always_on_top)
+        QShortcut(QKeySequence("C"), self, activated=self._toggle_crop_mode)
+        QShortcut(QKeySequence("M"), self, activated=self._toggle_mute)
+        QShortcut(QKeySequence("R"), self, activated=self._manual_reconnect)
+        QShortcut(QKeySequence("S"), self, activated=self.open_settings)
+        QShortcut(QKeySequence("Escape"), self, activated=self._cancel_crop_mode)
+        QShortcut(QKeySequence("Q"), self, activated=self._quit_app)
+
+    def _sync_controls_from_config(self) -> None:
+        self._pin_btn.setChecked(self._config.always_on_top)
+        self._pin_btn.setText("On Top" if self._config.always_on_top else "Normal")
+
+        self._mute_btn.setChecked(self._config.muted)
+        self._mute_btn.setText("Muted" if self._config.muted else "Audio")
+
+        self._vol_slider.blockSignals(True)
+        self._vol_slider.setValue(int(round(self._config.volume * 100)))
+        self._vol_slider.blockSignals(False)
+
+        self._audio.setMuted(self._config.muted)
+        self._audio.setVolume(self._config.volume)
+        self._apply_surface_opacity(self._config.opacity)
+
+        if self._tray is not None:
+            self._act_on_top.setChecked(self._config.always_on_top)
+            self._act_all_desktops.setChecked(self._config.on_all_desktops)
+            self._act_mute.setChecked(self._config.muted)
+
+    # ------------------------------------------------------------------ KWin Wayland sync
+    def setVisible(self, visible: bool) -> None:  # noqa: N802
+        if visible and not self.isVisible():
+            pos = self._saved_position()
+            if self._kwin_available:
+                res = arm_window_placement(
+                    resource_class=APP_ID,
+                    window_title=APP_NAME,
+                    keep_above=self._config.always_on_top,
+                    on_all_desktops=self._config.on_all_desktops,
+                    skip_taskbar=self._config.skip_taskbar,
+                    opacity=1.0,
+                    position=pos,
+                    fallback_size=(self.width(), self.height()),
+                    ttl_ms=2000,
+                )
+                self._armed_initial_placement = res.ok
+            elif pos is not None:
+                self.move(pos[0], pos[1])
+                self._armed_initial_placement = True
+        super().setVisible(visible)
+
+    def schedule_kwin_sync(self, *, restore_position: bool = False) -> None:
+        """Apply KWin state after Wayland maps the window surface."""
+        if restore_position:
+            self._pending_position_restore = True
+        # If pre-show windowAdded hook was armed, skip post-show position jump;
+        # only sync blur and state flags as a lightweight safety net.
+        do_pos = restore_position and not self._armed_initial_placement
+        QTimer.singleShot(150, lambda: self._apply_kwin_state(restore_position=do_pos))
+        QTimer.singleShot(700, lambda: self._apply_kwin_state(restore_position=False))
+
+    def _saved_position(self) -> tuple[int, int] | None:
+        if self._config.window_x is not None and self._config.window_y is not None:
+            return (self._config.window_x, self._config.window_y)
+        return None
+
+    def _apply_surface_opacity(self, opacity: float) -> None:
+        alpha = max(0.35, min(1.0, float(opacity)))
+        self._canvas.set_opacity(alpha)
+        want_blur = (alpha < 0.999) and not self._canvas.is_crop_mode()
+        set_blur_behind(self.windowHandle(), want_blur)
+
+    def _apply_kwin_state(self, *, restore_position: bool = False) -> None:
+        self._apply_surface_opacity(self._config.opacity)
+        pos = (
+            self._saved_position()
+            if (restore_position and self._pending_position_restore)
+            else None
+        )
+        if self._kwin_available:
+            apply_window_state(
+                resource_class=APP_ID,
+                window_title=APP_NAME,
+                keep_above=self._config.always_on_top,
+                on_all_desktops=self._config.on_all_desktops,
+                skip_taskbar=self._config.skip_taskbar,
+                opacity=1.0,
+                position=pos,
+            )
+            return
+
+        # Fallback for non-KWin environments (e.g., X11)
+        if pos is not None:
+            self._pending_position_restore = False
+            self.move(pos[0], pos[1])
+        has_flag = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        if has_flag != self._config.always_on_top:
+            self.setWindowFlag(
+                Qt.WindowType.WindowStaysOnTopHint, self._config.always_on_top
+            )
+            self.show()
+
+    def _on_canvas_move_started(self) -> None:
+        self._pending_position_restore = False
+        self._awaiting_move_finish = True
+        # Backup timer in case pointer leaves screen after drag
+        self._pos_query_timer.start(1500)
+
+    def _on_canvas_pointer_activity(self) -> None:
+        if self._awaiting_move_finish:
+            self._awaiting_move_finish = False
+            self._pos_query_timer.start(150)
+
+    def _capture_window_position(self) -> None:
+        if not self.isVisible() or self._canvas.is_crop_mode():
+            return
+        if self._kwin_available:
+            request_window_position(
+                resource_class=APP_ID,
+                window_title=APP_NAME,
+                receiver=self._pos_receiver,
+            )
+        else:
+            self._on_kwin_position_received(self.x(), self.y())
+
+    def _on_kwin_position_received(self, x: int, y: int) -> None:
+        if self._config.window_x != x or self._config.window_y != y:
+            self._config.window_x = x
+            self._config.window_y = y
+            self._config.save()
+
+    def _on_pin_clicked(self, checked: bool) -> None:
+        self._set_always_on_top(checked)
+
+    def _toggle_always_on_top(self) -> None:
+        self._set_always_on_top(not self._config.always_on_top)
+
+    def _set_always_on_top(self, enabled: bool) -> None:
+        self._config.always_on_top = bool(enabled)
+        self._config.save()
+        self._sync_controls_from_config()
+        self._apply_kwin_state()
+
+    def _set_on_all_desktops(self, enabled: bool) -> None:
+        self._config.on_all_desktops = bool(enabled)
+        self._config.save()
+        self._sync_controls_from_config()
+        self._apply_kwin_state()
+
+    # ------------------------------------------------------------------ Audio controls
+    def _on_mute_clicked(self, checked: bool) -> None:
+        self._set_muted(checked)
+
+    def _toggle_mute(self) -> None:
+        self._set_muted(not self._config.muted)
+
+    def _set_muted(self, muted: bool) -> None:
+        self._config.muted = bool(muted)
+        self._config.save()
+        self._sync_controls_from_config()
+
+    def _on_volume_changed(self, value: int) -> None:
+        self._config.volume = max(0.0, min(1.0, value / 100.0))
+        if self._config.muted and value > 0:
+            self._config.muted = False
+        self._config.save()
+        self._sync_controls_from_config()
+
+    # ------------------------------------------------------------------ Crop mode
+    def _toggle_crop_mode(self) -> None:
+        if self._canvas.is_crop_mode():
+            self._cancel_crop_mode()
+        else:
+            self._enter_crop_mode()
+
+    def _enter_crop_mode_from_tray(self) -> None:
+        if not self.isVisible():
+            self._show_from_tray()
+        self._enter_crop_mode()
+
+    def _enter_crop_mode(self) -> None:
+        if self._canvas.is_crop_mode():
+            return
+        self._pre_crop_size = (self.width(), self.height())
+        # Give comfortable room to draw the crib rectangle if the PiP window is very small
+        if self.width() < 560 or self.height() < 340:
+            self.resize(max(self.width(), 640), max(self.height(), 390))
+        self._canvas.set_crop_mode(True)
+        set_blur_behind(self.windowHandle(), False)
+        self._hud.hide()
+        self._position_huds()
+        self._crop_hud.show()
+        self._crop_hud.raise_()
+
+    def _apply_crop(self) -> None:
+        if not self._canvas.is_crop_mode():
+            return
+        new_crop = self._canvas.draft_crop().clamped()
+        self._config.crop = new_crop
+        self._canvas.set_crop(new_crop)
+        self._canvas.set_crop_mode(False)
+        self._crop_hud.hide()
+
+        # Fit PiP window cleanly to the cropped crib aspect ratio
+        target_w = self._pre_crop_size[0] if self._pre_crop_size else self.width()
+        aspect = self._displayed_aspect_ratio()
+        if aspect is not None:
+            w, h = self._fit_size_to_aspect(target_w, int(round(target_w / aspect)), aspect, prefer_width=True)
+            self._apply_snapped_size(w, h)
+        elif self._pre_crop_size is not None:
+            self._apply_snapped_size(*self._pre_crop_size)
+
+        self._pre_crop_size = None
+        self._config.window_width = self.width()
+        self._config.window_height = self.height()
+        self._config.save()
+        self._apply_surface_opacity(self._config.opacity)
+
+    def _cancel_crop_mode(self) -> None:
+        if not self._canvas.is_crop_mode():
+            return
+        self._canvas.set_crop_mode(False)
+        self._crop_hud.hide()
+        if self._pre_crop_size is not None:
+            self.resize(*self._pre_crop_size)
+            self._pre_crop_size = None
+        self._apply_surface_opacity(self._config.opacity)
+
+    # ------------------------------------------------------------------ Stream playback
+    def start_feed(self) -> None:
+        self._reconnect_timer.stop()
+        self._demo_timer.stop()
+        self._player.stop()
+        self._reconnect_attempt = 0
+        self._has_received_frame = False
+        self._last_frame_at = 0.0
+
+        if self._config.demo_mode:
+            self._canvas.set_status("", warning=False, live=True)
+            self._demo_timer.start()
+            self._on_demo_tick()
+            return
+
+        if not self._config.stream_url:
+            self._canvas.clear_frame()
+            self._canvas.set_status(
+                "No stream URL configured.\n\n"
+                "Hover and click ⚙ Settings (or press S)\n"
+                "to enter your Nanit RTMP URL or try Demo Mode.",
+                warning=False,
+                live=False,
+            )
+            return
+
+        self._connect_stream()
+
+    def _apply_playback_options(self, *, fast_probe: bool = True) -> None:
+        opts = QPlaybackOptions()
+        # Use a small probe size (32 KB vs FFmpeg's 5 MB default) so live RTMP/FLV
+        # streams begin decoding on the first keyframe instead of waiting ~5s.
+        opts.setProbeSize(32768 if fast_probe else 131072)
+        opts.setNetworkTimeout(8000)
+        self._player.setPlaybackOptions(opts)
+
+    def _connect_stream(self) -> None:
+        if self._config.demo_mode or not self._config.stream_url:
+            return
+        self._player.stop()
+        # On repeated errors, relax probe size slightly in case a stream needs larger headers
+        self._apply_playback_options(fast_probe=(self._reconnect_attempt < 2))
+        self._stream_started_at = time.monotonic()
+        self._last_frame_at = 0.0
+        self._canvas.set_status("Connecting to Nanit stream...", warning=False, live=False)
+        url = QUrl.fromUserInput(self._config.stream_url)
+        self._player.setSource(url)
+        self._player.play()
+
+    def _manual_reconnect(self) -> None:
+        self._reconnect_attempt = 0
+        self.start_feed()
+
+    def _schedule_reconnect(self, reason: str) -> None:
+        if self._config.demo_mode or not self._config.stream_url:
+            return
+        self._reconnect_attempt += 1
+        delay_sec = min(10, 2 * self._reconnect_attempt)
+        self._canvas.set_status(
+            f"{reason} — reconnecting in {delay_sec}s", warning=True, live=False
+        )
+        if not self._reconnect_timer.isActive():
+            self._reconnect_timer.start(delay_sec * 1000)
+
+    def _on_demo_tick(self) -> None:
+        img = render_demo_frame()
+        self._last_frame_at = time.monotonic()
+        self._has_received_frame = True
+        self._canvas.set_frame(img)
+        if not self._did_initial_aspect_snap:
+            self._did_initial_aspect_snap = True
+            if self._config.lock_aspect_ratio:
+                self._snap_window_to_aspect(prefer_width=True)
+
+    def _on_video_frame(self, frame: QVideoFrame) -> None:
+        if not frame.isValid():
+            return
+        img = frame.toImage()
+        if img.isNull():
+            return
+        self._last_frame_at = time.monotonic()
+        self._has_received_frame = True
+        self._reconnect_attempt = 0
+        self._canvas.set_frame(img)
+        self._canvas.set_status("", warning=False, live=True)
+        if not self._did_initial_aspect_snap:
+            self._did_initial_aspect_snap = True
+            if self._config.lock_aspect_ratio:
+                self._snap_window_to_aspect(prefer_width=True)
+
+    def _on_player_error(self, error: QMediaPlayer.Error, msg: str) -> None:
+        if error == QMediaPlayer.Error.NoError:
+            return
+        short = msg.strip() or str(error.name)
+        self._schedule_reconnect(f"Stream error ({short[:42]})")
+
+    def _on_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
+        if status in (
+            QMediaPlayer.MediaStatus.EndOfMedia,
+            QMediaPlayer.MediaStatus.InvalidMedia,
+        ):
+            self._schedule_reconnect("Stream ended")
+
+    def _on_watchdog_tick(self) -> None:
+        if self._config.demo_mode or not self._config.stream_url:
+            return
+        if self._reconnect_timer.isActive():
+            return
+
+        now = time.monotonic()
+        ref = self._last_frame_at if self._last_frame_at > 0 else self._stream_started_at
+        if ref <= 0:
+            return
+
+        elapsed = now - ref
+        if elapsed >= self._config.stale_timeout_sec:
+            self._schedule_reconnect("Stream stalled")
+        elif self._has_received_frame and elapsed >= 4.0:
+            secs = int(math.floor(elapsed))
+            self._canvas.set_status(
+                f"Feed frozen ({secs}s) — waiting...", warning=True, live=False
+            )
+
+    # ------------------------------------------------------------------ Settings & menus
+    def open_settings(self) -> None:
+        dlg = SettingsDialog(self._config, self)
+        dlg.opacity_changed.connect(self._apply_surface_opacity)
+        if dlg.exec() == SettingsDialog.DialogCode.Accepted:
+            old_url = self._config.stream_url
+            old_demo = self._config.demo_mode
+            dlg.apply_to_config(self._config)
+            self._config.save()
+            self._canvas.set_crop(self._config.crop)
+            self._sync_controls_from_config()
+            self._apply_kwin_state()
+            if self._config.lock_aspect_ratio:
+                self._snap_window_to_aspect(prefer_width=True)
+            if self._config.stream_url != old_url or self._config.demo_mode != old_demo:
+                self._did_initial_aspect_snap = False
+                self.start_feed()
+        else:
+            # Revert live opacity preview if user cancelled
+            self._apply_surface_opacity(self._config.opacity)
+
+    def _show_context_menu(self, global_pos: QPointF) -> None:
+        menu = QMenu(self)
+
+        act_top = menu.addAction("Display Over Other Windows")
+        act_top.setCheckable(True)
+        act_top.setChecked(self._config.always_on_top)
+        act_top.triggered.connect(self._set_always_on_top)
+
+        act_desk = menu.addAction("Show on All Desktops")
+        act_desk.setCheckable(True)
+        act_desk.setChecked(self._config.on_all_desktops)
+        act_desk.triggered.connect(self._set_on_all_desktops)
+
+        act_aspect = menu.addAction("Lock Aspect Ratio")
+        act_aspect.setCheckable(True)
+        act_aspect.setChecked(self._config.lock_aspect_ratio)
+        act_aspect.triggered.connect(self._set_lock_aspect_ratio)
+
+        menu.addSeparator()
+
+        act_crop = menu.addAction("Crop to Crib...")
+        act_crop.triggered.connect(self._enter_crop_mode)
+
+        if not self._config.crop.is_full_frame():
+            act_reset_crop = menu.addAction("Reset Crop (Full Frame)")
+            act_reset_crop.triggered.connect(self._reset_crop_now)
+
+        act_mute = menu.addAction("Mute Audio")
+        act_mute.setCheckable(True)
+        act_mute.setChecked(self._config.muted)
+        act_mute.triggered.connect(self._set_muted)
+
+        menu.addSeparator()
+
+        act_reconnect = menu.addAction("Reconnect Stream")
+        act_reconnect.triggered.connect(self._manual_reconnect)
+
+        act_settings = menu.addAction("Settings...")
+        act_settings.triggered.connect(self.open_settings)
+
+        menu.addSeparator()
+
+        if self._tray is not None:
+            act_hide = menu.addAction("Hide to Tray")
+            act_hide.triggered.connect(self._hide_to_tray)
+
+        act_quit = menu.addAction("Quit")
+        act_quit.triggered.connect(self._quit_app)
+
+        menu.exec(global_pos.toPoint())
+
+    def _set_lock_aspect_ratio(self, enabled: bool) -> None:
+        self._config.lock_aspect_ratio = bool(enabled)
+        self._config.save()
+        if self._config.lock_aspect_ratio:
+            self._snap_window_to_aspect(prefer_width=True)
+
+    def _reset_crop_now(self) -> None:
+        self._config.crop = CropRect()
+        self._config.save()
+        self._canvas.set_crop(self._config.crop)
+        if self._config.lock_aspect_ratio:
+            self._snap_window_to_aspect(prefer_width=True)
+
+    # ------------------------------------------------------------------ Aspect-ratio locking
+    def _displayed_aspect_ratio(self) -> float | None:
+        frame_sz = self._canvas.current_frame_size()
+        if frame_sz is None:
+            return None
+        crop = self._canvas.crop()
+        cw = frame_sz[0] * crop.w
+        ch = frame_sz[1] * crop.h
+        if cw <= 0 or ch <= 0:
+            return None
+        return cw / ch
+
+    def _fit_size_to_aspect(
+        self,
+        width: int,
+        height: int,
+        aspect: float,
+        *,
+        prefer_width: bool,
+    ) -> tuple[int, int]:
+        min_w = self.minimumWidth()
+        min_h = self.minimumHeight()
+        max_w, max_h = 2200, 1400
+
+        if prefer_width:
+            w = float(width)
+            h = w / aspect
+        else:
+            h = float(height)
+            w = h * aspect
+
+        # Enforce minimum bounds while preserving aspect ratio
+        if w < min_w:
+            w = float(min_w)
+            h = w / aspect
+        if h < min_h:
+            h = float(min_h)
+            w = h * aspect
+
+        # Enforce maximum bounds while preserving aspect ratio
+        if w > max_w:
+            w = float(max_w)
+            h = w / aspect
+        if h > max_h:
+            h = float(max_h)
+            w = h * aspect
+
+        return (max(min_w, int(round(w))), max(min_h, int(round(h))))
+
+    def _apply_snapped_size(self, width: int, height: int) -> None:
+        self._snapping_aspect = True
+        try:
+            self.resize(width, height)
+            self._last_settled_size = (self.width(), self.height())
+        finally:
+            self._snapping_aspect = False
+
+    def _on_canvas_resize_started(self, edges: Qt.Edge) -> None:
+        self._pending_position_restore = False
+        self._last_resize_edges = edges
+        # Left/top edge resizes also change the window's top-left (x, y)
+        if edges & (Qt.Edge.LeftEdge | Qt.Edge.TopEdge):
+            self._awaiting_move_finish = True
+            self._pos_query_timer.start(1500)
+
+    def _snap_window_to_aspect(self, *, prefer_width: bool | None = None) -> None:
+        if (
+            self._snapping_aspect
+            or not self._config.lock_aspect_ratio
+            or self._canvas.is_crop_mode()
+        ):
+            return
+        aspect = self._displayed_aspect_ratio()
+        if aspect is None:
+            return
+
+        cur_w, cur_h = self.width(), self.height()
+        prev_w, prev_h = self._last_settled_size
+
+        # Already matches aspect ratio within rounding tolerance
+        expected_h = int(round(cur_w / aspect))
+        expected_w = int(round(cur_h * aspect))
+        if abs(cur_h - expected_h) <= 2 or abs(cur_w - expected_w) <= 2:
+            self._last_settled_size = (cur_w, cur_h)
+            self._last_resize_edges = None
+            return
+
+        if prefer_width is None:
+            edges = self._last_resize_edges
+            if edges is not None:
+                horiz = bool(edges & (Qt.Edge.LeftEdge | Qt.Edge.RightEdge))
+                vert = bool(edges & (Qt.Edge.TopEdge | Qt.Edge.BottomEdge))
+                if horiz and not vert:
+                    prefer_width = True
+                elif vert and not horiz:
+                    prefer_width = False
+
+        if prefer_width is None:
+            rel_dw = abs(cur_w - prev_w) / max(1, prev_w)
+            rel_dh = abs(cur_h - prev_h) / max(1, prev_h)
+            prefer_width = rel_dw >= rel_dh
+
+        target_w, target_h = self._fit_size_to_aspect(
+            cur_w, cur_h, aspect, prefer_width=prefer_width
+        )
+        self._last_resize_edges = None
+        if (target_w, target_h) != (cur_w, cur_h):
+            self._apply_snapped_size(target_w, target_h)
+            self._config.window_width = self.width()
+            self._config.window_height = self.height()
+            self._config.save()
+        else:
+            self._last_settled_size = (cur_w, cur_h)
+
+    # ------------------------------------------------------------------ Tray & lifecycle
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._toggle_visibility()
+
+    def _toggle_visibility(self) -> None:
+        if self.isVisible():
+            self._hide_to_tray()
+        else:
+            self._show_from_tray()
+
+    def _hide_to_tray(self) -> None:
+        if self._tray is None:
+            self.showMinimized()
+            return
+        if self._kwin_available and self.isVisible():
+            self._capture_window_position()
+            QTimer.singleShot(140, self._finish_hide_to_tray)
+        else:
+            self._finish_hide_to_tray()
+
+    def _finish_hide_to_tray(self) -> None:
+        self.hide()
+        if self._tray is not None:
+            self._act_show_hide.setText("Show PiP Window")
+
+    def _show_from_tray(self) -> None:
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if self._tray is not None:
+            self._act_show_hide.setText("Hide PiP Window")
+        self.schedule_kwin_sync(restore_position=True)
+
+    def _quit_app(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        if self._kwin_available and self.isVisible() and not self._canvas.is_crop_mode():
+            self._capture_window_position()
+            QTimer.singleShot(180, self._finalize_quit)
+        else:
+            self._finalize_quit()
+
+    def _finalize_quit(self) -> None:
+        self._player.stop()
+        self._demo_timer.stop()
+        if self._tray is not None:
+            self._tray.hide()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    # ------------------------------------------------------------------ HUD positioning & events
+    def _position_huds(self) -> None:
+        for bar in (self._hud, self._crop_hud):
+            bar.adjustSize()
+            bw = min(bar.sizeHint().width(), self.width() - 16)
+            bh = bar.sizeHint().height()
+            bx = max(8, (self.width() - bw) // 2)
+            by = max(8, self.height() - bh - 10)
+            bar.setGeometry(bx, by, bw, bh)
+
+    def _show_hud(self) -> None:
+        if self._canvas.is_crop_mode():
+            return
+        self._hud_hide_timer.stop()
+        self._position_huds()
+        self._hud.show()
+        self._hud.raise_()
+
+    def _maybe_hide_hud(self) -> None:
+        if not self.underMouse() and not self._hud.underMouse():
+            self._hud.hide()
+
+    def _persist_window_size(self) -> None:
+        if not self._canvas.is_crop_mode():
+            self._config.window_width = self.width()
+            self._config.window_height = self.height()
+            self._config.save()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._position_huds()
+        if not self._snapping_aspect:
+            if self._config.lock_aspect_ratio and not self._canvas.is_crop_mode():
+                self._aspect_snap_timer.start(100)
+            self._resize_save_timer.start(450)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        super().enterEvent(event)
+        self._show_hud()
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().leaveEvent(event)
+        self._hud_hide_timer.start(900)
+        if self._awaiting_move_finish:
+            self._awaiting_move_finish = False
+            self._pos_query_timer.start(150)
+        elif not self._canvas.is_crop_mode():
+            # Also catches KWin Alt+Drag moves once cursor leaves the PiP window
+            self._pos_query_timer.start(600)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._position_huds()
+        self._apply_surface_opacity(self._config.opacity)
+        self.schedule_kwin_sync(restore_position=True)

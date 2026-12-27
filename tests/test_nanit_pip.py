@@ -1,0 +1,170 @@
+"""Automated headless tests for Nanit PiP."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_FFMPEG_DISABLE_ENCODER_PROBE", "1")
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage
+from PySide6.QtWidgets import QApplication
+
+from nanit_pip.app import NanitPipWindow
+from nanit_pip.config import AppConfig, CropRect
+from nanit_pip.demo import render_demo_frame
+from nanit_pip.kwin import KWinPositionReceiver, _build_arm_placement_js, _build_kwin_js
+from nanit_pip.settings_dialog import SettingsDialog
+
+
+class NanitPipTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp_xdg = tempfile.TemporaryDirectory()
+        cls._prev_xdg = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = cls._tmp_xdg.name
+        cls._app = QApplication.instance() or QApplication([])
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._prev_xdg is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = cls._prev_xdg
+        cls._tmp_xdg.cleanup()
+
+    def test_config_roundtrip_and_clamping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg = AppConfig(
+                stream_url="rtmp://192.168.1.100:1935/local/baby123",
+                crop=CropRect(x=0.25, y=0.15, w=0.5, h=0.6),
+                always_on_top=True,
+                on_all_desktops=False,
+                skip_taskbar=True,
+                lock_aspect_ratio=True,
+                muted=False,
+                volume=0.8,
+                opacity=0.75,
+                window_x=1420,
+                window_y=84,
+                window_width=480,
+                window_height=320,
+            )
+            cfg.save(cfg_path)
+            loaded = AppConfig.load(cfg_path)
+            self.assertEqual(loaded.stream_url, cfg.stream_url)
+            self.assertEqual(loaded.crop, CropRect(0.25, 0.15, 0.5, 0.6))
+            self.assertEqual((loaded.window_x, loaded.window_y), (1420, 84))
+            self.assertAlmostEqual(loaded.opacity, 0.75, places=4)
+            self.assertFalse(loaded.muted)
+
+    def test_kwin_js_generation(self) -> None:
+        js = _build_kwin_js(
+            resource_class="io.github.nanit_pip",
+            window_title="Nanit PiP",
+            keep_above=True,
+            on_all_desktops=True,
+            skip_taskbar=False,
+            opacity=1.0,
+            position=(1400, 90),
+            report_to_service=":1.999",
+        )
+        self.assertIn("w.keepAbove = true;", js)
+        self.assertIn("w.onAllDesktops = true;", js)
+        self.assertIn("w.skipTaskbar = false;", js)
+        self.assertIn("w.frameGeometry = geo;", js)
+        self.assertIn("workspace.virtualScreenGeometry", js)
+        self.assertIn('callDBus(":1.999"', js)
+        self.assertNotIn("gw", js)
+
+        arm_js = _build_arm_placement_js(
+            resource_class="io.github.nanit_pip",
+            window_title="Nanit PiP",
+            keep_above=True,
+            position=(1400, 90),
+            fallback_size=(440, 280),
+        )
+        self.assertIn("workspace.windowAdded.connect", arm_js)
+        self.assertIn("const gw =", arm_js)
+        self.assertIn("geo.width = gw;", arm_js)
+
+    def test_position_receiver_parses_coords(self) -> None:
+        rec = KWinPositionReceiver()
+        received: list[tuple[int, int]] = []
+        rec.position_received.connect(lambda x, y: received.append((x, y)))
+        rec.reportPosition("1420,84")
+        rec.reportPosition("-50, 200.4")
+        rec.reportPosition("invalid")
+        self.assertEqual(received, [(1420, 84), (-50, 200)])
+
+    def test_demo_frame_rendering(self) -> None:
+        img = render_demo_frame(640, 360, now=1.25)
+        self.assertFalse(img.isNull())
+        self.assertEqual((img.width(), img.height()), (640, 360))
+
+    def test_window_crop_aspect_opacity_and_playback_options(self) -> None:
+        cfg = AppConfig(
+            demo_mode=True,
+            lock_aspect_ratio=True,
+            opacity=0.60,
+            window_width=440,
+            window_height=400,
+        )
+        win = NanitPipWindow(cfg)
+        self.addCleanup(win.close)
+        win.show()
+        self._app.processEvents()
+
+        # Fast RTMP probe size configured
+        self.assertEqual(win._player.playbackOptions().probeSize(), 32768)
+
+        # Initial aspect snap to 960x540 (16:9)
+        self.assertAlmostEqual(win.width() / win.height(), 960 / 540, delta=0.02)
+
+        # Per-pixel translucency matches 60% opacity
+        img = QImage(win._canvas.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(0)
+        win._canvas.render(img)
+        alpha = img.pixelColor(img.width() // 2, img.height() // 2).alpha()
+        self.assertGreaterEqual(alpha, 140)
+        self.assertLessEqual(alpha, 168)
+
+        # Interactive crop + aspect-locked horizontal & vertical resizing
+        win._enter_crop_mode()
+        self.assertTrue(win._canvas.is_crop_mode())
+        win._canvas._draft_crop = CropRect(0.3, 0.1, 0.4, 0.8)
+        win._apply_crop()
+        self.assertFalse(win._canvas.is_crop_mode())
+        crop_aspect = (960 * 0.4) / (540 * 0.8)
+        self.assertAlmostEqual(win.width() / win.height(), crop_aspect, delta=0.02)
+
+        win._on_canvas_resize_started(Qt.Edge.RightEdge)
+        win.resize(320, win.height())
+        win._snap_window_to_aspect()
+        self.assertEqual(win.width(), 320)
+        self.assertLessEqual(abs(win.height() - round(320 / crop_aspect)), 1)
+
+        win._on_canvas_resize_started(Qt.Edge.BottomEdge)
+        win.resize(win.width(), 450)
+        win._snap_window_to_aspect()
+        self.assertEqual(win.height(), 450)
+        self.assertLessEqual(abs(win.width() - round(450 * crop_aspect)), 1)
+
+        # Settings dialog live preview signal & apply
+        dlg = SettingsDialog(cfg, win)
+        seen: list[float] = []
+        dlg.opacity_changed.connect(seen.append)
+        dlg.opacity_slider.setValue(85)
+        self.assertTrue(seen)
+        self.assertAlmostEqual(seen[-1], 0.85, places=4)
+        dlg.apply_to_config(cfg)
+        self.assertAlmostEqual(cfg.opacity, 0.85, places=4)
+
+
+if __name__ == "__main__":
+    unittest.main()

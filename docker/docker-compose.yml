@@ -1,0 +1,17 @@
+services:
+  nanit-web:
+    image: deltathreed/nanit-web:latest
+    container_name: nanit-web
+    restart: unless-stopped
+    ports:
+      - "${NANIT_HTTP_PORT:-8080}:8080"
+      - "${NANIT_RTMP_PORT:-1935}:1935"
+    volumes:
+      - ./data:/data
+    environment:
+      # Must be your Docker host's LAN IP (reachable by the Nanit camera), NOT 127.0.0.1
+      - NANIT_RTMP_ADDR=${NANIT_HOST_IP}:${NANIT_RTMP_PORT:-1935}
+      - NANIT_HTTP_PORT=8080
+      - NANIT_RTMP_AUTO_START=true
+      - NANIT_LOG_LEVEL=${NANIT_LOG_LEVEL:-info}
+      - NANIT_HISTORY_ENABLED=${NANIT_HISTORY_ENABLED:-true}
