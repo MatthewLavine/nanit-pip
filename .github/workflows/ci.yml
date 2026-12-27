@@ -21,11 +21,17 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install ruff
-        run: pip install ruff
+      - name: Install lint & type-check tools
+        run: pip install ruff mypy "PySide6>=6.10"
 
       - name: Lint Python with ruff
         run: ruff check nanit_pip tests
+
+      - name: Check Python formatting with ruff
+        run: ruff format --check --diff nanit_pip tests
+
+      - name: Type-check Python with mypy
+        run: mypy nanit_pip tests
 
       - name: Lint install.sh with ShellCheck
         run: shellcheck install.sh

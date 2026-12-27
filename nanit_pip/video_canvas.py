@@ -47,7 +47,9 @@ class VideoCanvas(QWidget):
         self._show_live_badge = False
 
         # Interactive crop drag state
-        self._drag_mode: str | None = None  # "new", "move", or handle id ("nw","n","ne","e","se","s","sw","w")
+        self._drag_mode: str | None = (
+            None  # "new", "move", or handle id ("nw","n","ne","e","se","s","sw","w")
+        )
         self._drag_start_img_pt = QPointF()
         self._drag_start_crop = CropRect()
 
@@ -438,9 +440,9 @@ class VideoCanvas(QWidget):
                     top = max(0.0, min(bottom - MIN_CROP_NORM, s.y + dy))
                 if "s" in self._drag_mode:
                     bottom = min(1.0, max(top + MIN_CROP_NORM, s.y + s.h + dy))
-                self._draft_crop = CropRect(
-                    left, top, right - left, bottom - top
-                ).clamped(MIN_CROP_NORM)
+                self._draft_crop = CropRect(left, top, right - left, bottom - top).clamped(
+                    MIN_CROP_NORM
+                )
 
             self.update()
             event.accept()

@@ -14,21 +14,34 @@ import os
 import tempfile
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from PySide6.QtCore import ClassInfo, QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QRegion, QWindow
 
+shiboken6: Any
 try:
-    import shiboken6
-except ImportError:
-    shiboken6 = None  # type: ignore[assignment]
+    import shiboken6 as _shiboken6
 
-try:
-    from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+    shiboken6 = _shiboken6
 except ImportError:
-    QDBusConnection = None  # type: ignore[assignment]
-    QDBusInterface = None  # type: ignore[assignment]
-    QDBusMessage = None  # type: ignore[assignment]
+    shiboken6 = None
+
+QDBusConnection: Any
+QDBusInterface: Any
+QDBusMessage: Any
+try:
+    from PySide6.QtDBus import QDBusConnection as _QDBusConnection
+    from PySide6.QtDBus import QDBusInterface as _QDBusInterface
+    from PySide6.QtDBus import QDBusMessage as _QDBusMessage
+
+    QDBusConnection = _QDBusConnection
+    QDBusInterface = _QDBusInterface
+    QDBusMessage = _QDBusMessage
+except ImportError:
+    QDBusConnection = None
+    QDBusInterface = None
+    QDBusMessage = None
 
 HAS_QT_DBUS = QDBusConnection is not None
 
@@ -36,7 +49,7 @@ DBUS_POS_PATH = "/NanitPip/Position"
 DBUS_POS_INTERFACE = "io.github.nanit_pip.Position"
 
 
-@ClassInfo({"D-Bus Interface": DBUS_POS_INTERFACE})
+@ClassInfo({"D-Bus Interface": DBUS_POS_INTERFACE})  # type: ignore[call-arg, operator]
 class KWinPositionReceiver(QObject):
     """Receives window (x, y) coordinates pushed back from KWin via callDBus."""
 
@@ -136,9 +149,7 @@ def _build_kwin_js(
     if keep_above is not None:
         assignments.append(f"w.keepAbove = {'true' if keep_above else 'false'};")
     if on_all_desktops is not None:
-        assignments.append(
-            f"w.onAllDesktops = {'true' if on_all_desktops else 'false'};"
-        )
+        assignments.append(f"w.onAllDesktops = {'true' if on_all_desktops else 'false'};")
     if skip_taskbar is not None:
         assignments.append(f"w.skipTaskbar = {'true' if skip_taskbar else 'false'};")
     if opacity is not None:
@@ -246,9 +257,7 @@ def _run_kwin_js(js_code: str, *, defer_unload_ms: int = 0) -> KWinResult:
             run_reply = script_obj.call("run")
             if run_reply.type() == QDBusMessage.MessageType.ErrorMessage:
                 scripting.call("unloadScript", plugin_name)
-                return KWinResult(
-                    False, f"Script.run failed: {run_reply.errorMessage()}"
-                )
+                return KWinResult(False, f"Script.run failed: {run_reply.errorMessage()}")
         else:
             # Fallback for KWin builds where Scripting.start runs queued scripts
             scripting.call("start")
@@ -326,9 +335,7 @@ def _build_arm_placement_js(
     if keep_above is not None:
         assignments.append(f"w.keepAbove = {'true' if keep_above else 'false'};")
     if on_all_desktops is not None:
-        assignments.append(
-            f"w.onAllDesktops = {'true' if on_all_desktops else 'false'};"
-        )
+        assignments.append(f"w.onAllDesktops = {'true' if on_all_desktops else 'false'};")
     if skip_taskbar is not None:
         assignments.append(f"w.skipTaskbar = {'true' if skip_taskbar else 'false'};")
     if opacity is not None:

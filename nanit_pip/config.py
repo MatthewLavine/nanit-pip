@@ -32,12 +32,7 @@ class CropRect:
         return CropRect(x=round(x, 5), y=round(y, 5), w=round(w, 5), h=round(h, 5))
 
     def is_full_frame(self) -> bool:
-        return (
-            self.x <= 0.001
-            and self.y <= 0.001
-            and self.w >= 0.999
-            and self.h >= 0.999
-        )
+        return self.x <= 0.001 and self.y <= 0.001 and self.w >= 0.999 and self.h >= 0.999
 
 
 @dataclass
