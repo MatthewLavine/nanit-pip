@@ -10,11 +10,11 @@ import sys
 # Skip probing video/audio encoders in QtMultimedia (we only decode) for faster startup
 os.environ.setdefault("QT_FFMPEG_DISABLE_ENCODER_PROBE", "1")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from . import APP_ID, APP_NAME
-from .app import NanitPipWindow, load_app_icon
-from .config import AppConfig
+from . import APP_ID, APP_NAME  # noqa: E402
+from .app import NanitPipWindow, load_app_icon  # noqa: E402
+from .config import AppConfig  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

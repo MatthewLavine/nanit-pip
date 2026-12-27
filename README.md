@@ -1,5 +1,7 @@
 # Nanit PiP for KDE Plasma 6 (Wayland)
 
+[![CI](https://github.com/MatthewLavine/nanit-pip/actions/workflows/ci.yml/badge.svg)](https://github.com/MatthewLavine/nanit-pip/actions/workflows/ci.yml)
+
 A lightweight, floating Picture-in-Picture baby monitor viewer tailored for **KDE Plasma 6 on Wayland**, paired with a Docker bridge that restreams your Nanit camera locally over LAN.
 
 ## Features
