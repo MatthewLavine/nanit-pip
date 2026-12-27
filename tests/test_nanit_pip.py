@@ -14,7 +14,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_FFMPEG_DISABLE_ENCODER_PROBE", "1")
 
-from PySide6.QtCore import QCoreApplication, Qt
+from PySide6.QtCore import QByteArray, QCoreApplication, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
@@ -340,6 +340,76 @@ class NanitPipTests(unittest.TestCase):
         self.assertIn("Nanit PiP", dlg.windowTitle())
         self.assertGreaterEqual(dlg.sizeHint().width(), 420)
         self.assertGreaterEqual(dlg.sizeHint().height(), 160)
+
+    def test_follows_default_audio_output_changes(self) -> None:
+        class _FakeAudioDevice:
+            def __init__(self, dev_id: bytes) -> None:
+                self._id = QByteArray(dev_id)
+
+            def isNull(self) -> bool:
+                return not bool(self._id)
+
+            def id(self) -> QByteArray:
+                return self._id
+
+        speakers = _FakeAudioDevice(b"alsa_speakers")
+        headphones = _FakeAudioDevice(b"bluez_headphones")
+        hdmi = _FakeAudioDevice(b"alsa_hdmi")
+
+        state: dict[str, object] = {
+            "default": speakers,
+            "outputs": [speakers, headphones],
+            "bound": speakers,
+        }
+        set_calls: list[bytes] = []
+
+        def fake_set_device(dev: _FakeAudioDevice) -> None:
+            state["bound"] = dev
+            set_calls.append(bytes(dev.id().data()))
+
+        cfg = AppConfig(demo_mode=True, muted=False, volume=0.65)
+        with (
+            mock.patch(
+                "nanit_pip.app.QMediaDevices.defaultAudioOutput",
+                side_effect=lambda: state["default"],
+            ),
+            mock.patch(
+                "nanit_pip.app.QMediaDevices.audioOutputs",
+                side_effect=lambda: state["outputs"],
+            ),
+            mock.patch(
+                "nanit_pip.app.QAudioOutput.device",
+                side_effect=lambda: state["bound"],
+            ),
+            mock.patch(
+                "nanit_pip.app.QAudioOutput.setDevice",
+                side_effect=fake_set_device,
+            ),
+        ):
+            win = NanitPipWindow(cfg)
+            self.addCleanup(win.close)
+            self.assertEqual(set_calls, [b"alsa_speakers"])
+
+            # Switching system default output rebinds QAudioOutput immediately
+            state["default"] = headphones
+            win._media_devices.audioOutputsChanged.emit()
+            self.assertEqual(set_calls, [b"alsa_speakers", b"bluez_headphones"])
+            self.assertFalse(win._audio.isMuted())
+            self.assertAlmostEqual(win._audio.volume(), 0.65, places=2)
+
+            # Unrelated device hotplug with same default does not rebind
+            state["outputs"] = [speakers, headphones, hdmi]
+            win._media_devices.audioOutputsChanged.emit()
+            self.assertEqual(set_calls, [b"alsa_speakers", b"bluez_headphones"])
+
+            # If currently bound device disappears, fall back to active default
+            state["bound"] = hdmi
+            state["outputs"] = [speakers, headphones]
+            win._media_devices.audioOutputsChanged.emit()
+            self.assertEqual(
+                set_calls,
+                [b"alsa_speakers", b"bluez_headphones", b"bluez_headphones"],
+            )
 
 
 if __name__ == "__main__":
