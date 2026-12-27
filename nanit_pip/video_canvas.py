@@ -365,9 +365,9 @@ class VideoCanvas(QWidget):
             dot_r = 3.5
             pad_x = 8.0
             gap = 6.0
-            tw = pad_x + dot_r * 2 + gap + text_w + pad_x
+            pill_w = pad_x + dot_r * 2 + gap + text_w + pad_x
             th = fm.height() + 8
-            pill = QRectF(10, 8, tw, th)
+            pill = QRectF(10, 8, pill_w, th)
             p.setPen(QPen(QColor(148, 163, 184, 75), 1.0))
             p.setBrush(QColor(15, 23, 42, 190))
             p.drawRoundedRect(pill, 6, 6)
