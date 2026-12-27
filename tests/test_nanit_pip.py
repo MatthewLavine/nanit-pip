@@ -18,9 +18,10 @@ from PySide6.QtCore import QCoreApplication, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
-from nanit_pip import __version__, kwin
+from nanit_pip import REPO_URL, __version__, kwin
 from nanit_pip.__main__ import parse_args
-from nanit_pip.app import NanitPipWindow, _icon_asset_path
+from nanit_pip.about_dialog import AboutDialog
+from nanit_pip.app import NanitPipWindow, _icon_asset_path, load_app_icon
 from nanit_pip.config import AppConfig, CropRect
 from nanit_pip.demo import render_demo_frame
 from nanit_pip.kwin import (
@@ -330,6 +331,13 @@ class NanitPipTests(unittest.TestCase):
             # Receiving live status switches back to "Live"
             win._canvas.set_status("", warning=False, live=True)
             self.assertEqual(win._canvas._badge_label, "Live")
+
+    def test_about_dialog_links_to_github_repo(self) -> None:
+        dlg = AboutDialog(load_app_icon())
+        self.addCleanup(dlg.close)
+        self.assertIn(REPO_URL, dlg.links_label.text())
+        self.assertTrue(dlg.links_label.openExternalLinks())
+        self.assertIn("Nanit PiP", dlg.windowTitle())
 
 
 if __name__ == "__main__":
