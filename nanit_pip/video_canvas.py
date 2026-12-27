@@ -45,6 +45,8 @@ class VideoCanvas(QWidget):
         self._status_text = "Not connected"
         self._status_is_warning = False
         self._show_live_badge = False
+        self._badge_label = ""
+        self._badge_dot_color = QColor(34, 197, 94)
         self._sensor_text = ""
 
         # Interactive crop drag state
@@ -105,10 +107,26 @@ class VideoCanvas(QWidget):
             self._sensor_text = text
             self.update()
 
-    def set_status(self, text: str, *, warning: bool = False, live: bool = False) -> None:
+    def set_status(
+        self,
+        text: str,
+        *,
+        warning: bool = False,
+        live: bool = False,
+        badge: str = "",
+        badge_color: QColor | None = None,
+    ) -> None:
         self._status_text = text
         self._status_is_warning = warning
         self._show_live_badge = live
+        if badge:
+            self._badge_label = badge
+            self._badge_dot_color = badge_color or QColor(56, 189, 248)
+        elif live:
+            self._badge_label = "Live"
+            self._badge_dot_color = badge_color or QColor(34, 197, 94)
+        else:
+            self._badge_label = ""
         self.update()
 
     # ------------------------------------------------------------------ geometry helpers
@@ -238,8 +256,8 @@ class VideoCanvas(QWidget):
 
         p.setOpacity(1.0)
         if not self._crop_mode:
-            self._paint_status_badge(p, w_rect)
-            self._paint_sensor_badge(p, w_rect)
+            left_edge = self._paint_status_badge(p, w_rect)
+            self._paint_sensor_badge(p, w_rect, left_edge)
 
         # Subtle crisp outer border so floating window is always legible over dark apps
         p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
@@ -339,7 +357,7 @@ class VideoCanvas(QWidget):
             self._status_text or "Configure stream URL in Settings",
         )
 
-    def _paint_status_badge(self, p: QPainter, w_rect: QRectF) -> None:
+    def _paint_status_badge(self, p: QPainter, w_rect: QRectF) -> float:
         if self._status_is_warning and self._status_text:
             font = QFont()
             font.setPointSize(9)
@@ -354,8 +372,9 @@ class VideoCanvas(QWidget):
             p.drawRoundedRect(pill, 6, 6)
             p.setPen(QColor(255, 255, 255))
             p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._status_text)
-        elif self._show_live_badge:
-            label = "Live"
+            return pill.right()
+        if self._badge_label:
+            label = self._badge_label
             font = QFont()
             font.setPointSize(9)
             font.setBold(True)
@@ -375,14 +394,16 @@ class VideoCanvas(QWidget):
             dot_cx = pill.left() + pad_x + dot_r
             dot_cy = pill.center().y()
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(34, 197, 94))
+            p.setBrush(self._badge_dot_color)
             p.drawEllipse(QPointF(dot_cx, dot_cy), dot_r, dot_r)
 
             text_rect = QRectF(dot_cx + dot_r + gap, pill.top(), text_w + 2, pill.height())
             p.setPen(QColor(226, 232, 240))
             p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
+            return pill.right()
+        return 0.0
 
-    def _paint_sensor_badge(self, p: QPainter, w_rect: QRectF) -> None:
+    def _paint_sensor_badge(self, p: QPainter, w_rect: QRectF, left_edge: float) -> None:
         if not self._sensor_text:
             return
         font = QFont()
@@ -392,10 +413,10 @@ class VideoCanvas(QWidget):
         fm = p.fontMetrics()
         tw = fm.horizontalAdvance(self._sensor_text) + 18
         th = fm.height() + 8
-        left_reserve = 78 if self._show_live_badge else 28
-        if tw > w_rect.width() - left_reserve:
+        pill_left = w_rect.right() - tw - 10
+        if pill_left < max(10.0, left_edge + 8.0):
             return
-        pill = QRectF(w_rect.right() - tw - 10, 8, tw, th)
+        pill = QRectF(pill_left, 8, tw, th)
         p.setPen(QPen(QColor(148, 163, 184, 75), 1.0))
         p.setBrush(QColor(15, 23, 42, 190))
         p.drawRoundedRect(pill, 6, 6)
