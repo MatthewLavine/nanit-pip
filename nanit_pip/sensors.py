@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -128,8 +129,70 @@ def parse_status_payload(
     )
 
 
+def derive_history_sensor_url(
+    status_url: str,
+    baby_uid: str,
+    now_ts: int | None = None,
+) -> str:
+    """Derive the nanit-web /api/history/sensor/<uid> fallback URL from /api/status."""
+    base = status_url.strip().rstrip("/")
+    uid = baby_uid.strip()
+    if not base or not uid:
+        return ""
+    if base.endswith("/api/status"):
+        api_root = base[: -len("/status")]
+    elif base.endswith("/api"):
+        api_root = base
+    else:
+        api_root = f"{base}/api"
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    # Keep window <= 6 hours so nanit-web returns raw un-averaged readings.
+    return f"{api_root}/history/sensor/{uid}?start={now - 21600}&end={now + 300}&limit=200"
+
+
+def parse_history_payload(payload: bytes | str) -> SensorReading | None:
+    """Parse nanit-web's GET /api/history/sensor/<uid> response for latest readings."""
+    try:
+        text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+        data = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    readings = data.get("readings")
+    if not isinstance(readings, list) or not readings:
+        return None
+
+    temp_c: float | None = None
+    humidity: float | None = None
+    is_night: bool | None = None
+
+    # Readings are ordered ascending by timestamp, and temp/humidity often arrive in separate rows.
+    for entry in reversed(readings):
+        if not isinstance(entry, dict):
+            continue
+        if temp_c is None:
+            temp_c = _optional_positive_float(entry.get("temperature_celsius"))
+        if humidity is None:
+            humidity = _optional_positive_float(entry.get("humidity_percent"))
+        if is_night is None and isinstance(entry.get("is_night"), bool):
+            is_night = entry["is_night"]
+        if temp_c is not None and humidity is not None and is_night is not None:
+            break
+
+    if temp_c is None and humidity is None:
+        return None
+    return SensorReading(
+        temperature_c=temp_c,
+        humidity=humidity,
+        is_night=is_night,
+        baby_uid=str(data.get("baby_uid", "")),
+    )
+
+
 class SensorPoller(QObject):
-    """Periodically fetches live sensor telemetry from nanit-web's /api/status."""
+    """Periodically fetches live sensor telemetry from nanit-web's HTTP API."""
 
     reading_updated = Signal(object)
 
@@ -143,6 +206,7 @@ class SensorPoller(QObject):
         self._status_url = ""
         self._preferred_uid: str | None = None
         self._active_reply: QNetworkReply | None = None
+        self._active_is_history = False
         self._consecutive_errors = 0
 
     def configure(self, status_url: str, preferred_uid: str | None = None) -> None:
@@ -156,40 +220,68 @@ class SensorPoller(QObject):
 
     def stop(self) -> None:
         self._timer.stop()
+        self._active_is_history = False
         if self._active_reply is not None:
             self._active_reply.abort()
             self._active_reply.deleteLater()
             self._active_reply = None
 
-    def _poll_once(self) -> None:
-        if not self._status_url or self._active_reply is not None:
-            return
-        req = QNetworkRequest(QUrl(self._status_url))
+    def _start_request(self, url: str, *, is_history: bool) -> None:
+        req = QNetworkRequest(QUrl(url))
         req.setTransferTimeout(5000)
         reply = self._nam.get(req)
         self._active_reply = reply
+        self._active_is_history = is_history
         reply.finished.connect(self._on_reply_finished)
+
+    def _poll_once(self) -> None:
+        if not self._status_url or self._active_reply is not None:
+            return
+        self._start_request(self._status_url, is_history=False)
+
+    def _record_error(self) -> None:
+        self._consecutive_errors += 1
+        if self._consecutive_errors >= 3:
+            self.reading_updated.emit(None)
 
     def _on_reply_finished(self) -> None:
         reply = self._active_reply
+        is_history = self._active_is_history
         self._active_reply = None
+        self._active_is_history = False
         if reply is None:
             return
         try:
             if reply.error() != QNetworkReply.NetworkError.NoError:
-                self._consecutive_errors += 1
-                if self._consecutive_errors >= 3:
-                    self.reading_updated.emit(None)
+                self._record_error()
                 return
 
             raw = bytes(reply.readAll().data())
+            if is_history:
+                reading = parse_history_payload(raw)
+                if reading is not None:
+                    self._consecutive_errors = 0
+                    self.reading_updated.emit(reading)
+                else:
+                    self._record_error()
+                return
+
             reading = parse_status_payload(raw, preferred_uid=self._preferred_uid)
-            if reading is not None:
+            if reading is not None and (
+                reading.temperature_c is not None or reading.humidity is not None
+            ):
                 self._consecutive_errors = 0
                 self.reading_updated.emit(reading)
-            else:
-                self._consecutive_errors += 1
-                if self._consecutive_errors >= 3:
-                    self.reading_updated.emit(None)
+                return
+
+            # Fallback for nanit-web instances where /api/status returns babies: []
+            # until the container is restarted after initial web 2FA login.
+            if self._preferred_uid:
+                history_url = derive_history_sensor_url(self._status_url, self._preferred_uid)
+                if history_url:
+                    self._start_request(history_url, is_history=True)
+                    return
+
+            self._record_error()
         finally:
             reply.deleteLater()

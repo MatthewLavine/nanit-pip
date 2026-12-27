@@ -30,8 +30,10 @@ from nanit_pip.kwin import (
 )
 from nanit_pip.sensors import (
     SensorReading,
+    derive_history_sensor_url,
     derive_status_url,
     extract_baby_uid,
+    parse_history_payload,
     parse_status_payload,
 )
 from nanit_pip.settings_dialog import SettingsDialog
@@ -210,6 +212,26 @@ class NanitPipTests(unittest.TestCase):
         # Invalid/zero sensor readings are omitted cleanly
         self.assertEqual(SensorReading(temperature_c=0.0, humidity=0.0).format_badge("F"), "")
         self.assertIsNone(parse_status_payload("not-json"))
+
+        # History endpoint fallback (handles separate temp/humidity rows)
+        hist_url = derive_history_sensor_url(
+            "http://192.168.1.50:9050/api/status", "abc12345", now_ts=1700021600
+        )
+        self.assertEqual(
+            hist_url,
+            "http://192.168.1.50:9050/api/history/sensor/abc12345"
+            "?start=1700000000&end=1700021900&limit=200",
+        )
+        hist_payload = (
+            '{"baby_uid": "abc12345", "readings": ['
+            '{"timestamp": 100, "humidity_percent": 34.4},'
+            '{"timestamp": 200, "temperature_celsius": 23.9, "is_night": false}'
+            "]}"
+        )
+        hist_reading = parse_history_payload(hist_payload)
+        assert hist_reading is not None
+        self.assertEqual(hist_reading.format_badge("F"), "75.0°F · 34%")
+        self.assertEqual(hist_reading.format_badge("C"), "23.9°C · 34%")
 
     def test_window_crop_aspect_opacity_and_playback_options(self) -> None:
         cfg = AppConfig(
