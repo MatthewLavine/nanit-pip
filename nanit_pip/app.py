@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_ID, APP_NAME
+from .about_dialog import AboutDialog
 from .config import AppConfig, CropRect
 from .demo import render_demo_frame
 from .kwin import (
@@ -382,6 +383,10 @@ class NanitPipWindow(QWidget):
         act_settings = QAction("Settings...", self)
         act_settings.triggered.connect(self.open_settings)
         menu.addAction(act_settings)
+
+        act_about = QAction(f"About {APP_NAME}...", self)
+        act_about.triggered.connect(self.open_about)
+        menu.addAction(act_about)
 
         menu.addSeparator()
 
@@ -856,6 +861,10 @@ class NanitPipWindow(QWidget):
             # Revert live opacity preview if user cancelled
             self._apply_surface_opacity(self._config.opacity)
 
+    def open_about(self) -> None:
+        dlg = AboutDialog(self.windowIcon(), self)
+        dlg.exec()
+
     def _show_context_menu(self, global_pos: QPointF) -> None:
         menu = QMenu(self)
 
@@ -900,6 +909,9 @@ class NanitPipWindow(QWidget):
 
         act_settings = menu.addAction("Settings...")
         act_settings.triggered.connect(self.open_settings)
+
+        act_about = menu.addAction(f"About {APP_NAME}...")
+        act_about.triggered.connect(self.open_about)
 
         menu.addSeparator()
 
