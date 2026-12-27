@@ -58,6 +58,7 @@ jobs:
           pyinstaller \
             --noconfirm \
             --clean \
+            --paths . \
             --onedir \
             --name nanit-pip \
             --add-data "assets/io.github.nanit_pip.svg:assets" \
@@ -133,12 +134,22 @@ jobs:
           pyinstaller `
             --noconfirm `
             --clean `
+            --paths . `
             --onefile `
             --windowed `
             --name nanit-pip `
             --add-data "assets/io.github.nanit_pip.svg;assets" `
             --hidden-import PySide6.QtSvg `
             packaging/entrypoint.py
+
+      - name: Smoke test Windows executable
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $proc = Start-Process -FilePath ".\dist\nanit-pip.exe" -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) {
+            throw "Windows binary exited with code $($proc.ExitCode)"
+          }
 
       - name: Prepare Windows artifact
         run: |
@@ -170,6 +181,7 @@ jobs:
           pyinstaller \
             --noconfirm \
             --clean \
+            --paths . \
             --onedir \
             --windowed \
             --name "Nanit PiP" \
