@@ -4,6 +4,19 @@
 
 A lightweight, floating Picture-in-Picture baby monitor viewer tailored for **KDE Plasma 6 on Wayland**, paired with a Docker bridge that restreams your Nanit camera locally over LAN.
 
+## Screenshots
+
+| Floating PiP (Cropped to Crib + Native Blur) | Interactive Crib Crop Mode |
+|---|---|
+| ![Floating PiP window cropped to crib with hover HUD and frosted blur](docs/screenshots/pip-floating.png) | ![Interactive crop mode showing full nursery frame and cyan crib selection box](docs/screenshots/crop-mode.png) |
+
+<details>
+<summary>Settings dialog</summary>
+
+![Nanit PiP Settings dialog](docs/screenshots/settings.png)
+
+</details>
+
 ## Features
 - **Display over other windows (live toggle)** — Uses KDE KWin 6's D-Bus scripting API (`org.kde.KWin /Scripting`) to toggle `keepAbove`, `onAllDesktops`, and `skipTaskbar` natively on Wayland without flicker.
 - **Native KDE Blur behind translucent windows** — Uses a true translucent Wayland ARGB surface (`WA_TranslucentBackground`) and registers KWin's native `org_kde_kwin_blur_manager` (`KWindowEffects::enableBlurBehind`) whenever opacity is `< 100%`, with live preview in Settings.

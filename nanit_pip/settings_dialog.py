@@ -44,7 +44,7 @@ class SettingsDialog(QDialog):
         hint.setStyleSheet("color: #8892a0; font-size: 11px;")
         form.addRow("", hint)
 
-        self.demo_cb = QCheckBox("Use built-in Demo Nursery Feed (for testing crop & PiP)")
+        self.demo_cb = QCheckBox("Use built-in Demo Nursery Feed (for testing crop and PiP)")
         self.demo_cb.setChecked(config.demo_mode)
         form.addRow("", self.demo_cb)
 
