@@ -136,9 +136,7 @@ def _build_kwin_js(
     if keep_above is not None:
         assignments.append(f"w.keepAbove = {'true' if keep_above else 'false'};")
     if on_all_desktops is not None:
-        assignments.append(
-            f"w.onAllDesktops = {'true' if on_all_desktops else 'false'};"
-        )
+        assignments.append(f"w.onAllDesktops = {'true' if on_all_desktops else 'false'};")
     if skip_taskbar is not None:
         assignments.append(f"w.skipTaskbar = {'true' if skip_taskbar else 'false'};")
     if opacity is not None:
@@ -246,9 +244,7 @@ def _run_kwin_js(js_code: str, *, defer_unload_ms: int = 0) -> KWinResult:
             run_reply = script_obj.call("run")
             if run_reply.type() == QDBusMessage.MessageType.ErrorMessage:
                 scripting.call("unloadScript", plugin_name)
-                return KWinResult(
-                    False, f"Script.run failed: {run_reply.errorMessage()}"
-                )
+                return KWinResult(False, f"Script.run failed: {run_reply.errorMessage()}")
         else:
             # Fallback for KWin builds where Scripting.start runs queued scripts
             scripting.call("start")
@@ -326,9 +322,7 @@ def _build_arm_placement_js(
     if keep_above is not None:
         assignments.append(f"w.keepAbove = {'true' if keep_above else 'false'};")
     if on_all_desktops is not None:
-        assignments.append(
-            f"w.onAllDesktops = {'true' if on_all_desktops else 'false'};"
-        )
+        assignments.append(f"w.onAllDesktops = {'true' if on_all_desktops else 'false'};")
     if skip_taskbar is not None:
         assignments.append(f"w.skipTaskbar = {'true' if skip_taskbar else 'false'};")
     if opacity is not None:

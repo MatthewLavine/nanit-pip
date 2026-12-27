@@ -473,9 +473,7 @@ class NanitPipWindow(QWidget):
             self.move(pos[0], pos[1])
         has_flag = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         if has_flag != self._config.always_on_top:
-            self.setWindowFlag(
-                Qt.WindowType.WindowStaysOnTopHint, self._config.always_on_top
-            )
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._config.always_on_top)
             self.show()
 
     def _on_canvas_move_started(self) -> None:
@@ -583,7 +581,9 @@ class NanitPipWindow(QWidget):
         target_w = self._pre_crop_size[0] if self._pre_crop_size else self.width()
         aspect = self._displayed_aspect_ratio()
         if aspect is not None:
-            w, h = self._fit_size_to_aspect(target_w, round(target_w / aspect), aspect, prefer_width=True)
+            w, h = self._fit_size_to_aspect(
+                target_w, round(target_w / aspect), aspect, prefer_width=True
+            )
             self._apply_snapped_size(w, h)
         elif self._pre_crop_size is not None:
             self._apply_snapped_size(*self._pre_crop_size)
@@ -723,9 +723,7 @@ class NanitPipWindow(QWidget):
             self._schedule_reconnect("Stream stalled")
         elif self._has_received_frame and elapsed >= 4.0:
             secs = math.floor(elapsed)
-            self._canvas.set_status(
-                f"Feed frozen ({secs}s) — waiting...", warning=True, live=False
-            )
+            self._canvas.set_status(f"Feed frozen ({secs}s) — waiting...", warning=True, live=False)
 
     # ------------------------------------------------------------------ Settings & menus
     def open_settings(self) -> None:
@@ -1034,11 +1032,7 @@ class NanitPipWindow(QWidget):
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
-        if (
-            not self._kwin_available
-            and self.isVisible()
-            and not self._canvas.is_crop_mode()
-        ):
+        if not self._kwin_available and self.isVisible() and not self._canvas.is_crop_mode():
             self._pos_query_timer.start(350)
 
     def showEvent(self, event) -> None:
