@@ -316,11 +316,13 @@ class NanitPipTests(unittest.TestCase):
 
             # Startup shows "Connecting" pill
             self.assertEqual(win._canvas._badge_label, "Connecting")
+            first_player = win._player
             pm_conn = win._canvas.grab()
             self.assertFalse(pm_conn.isNull())
 
-            # Manual reconnect shows "Reconnecting" pill
+            # Manual reconnect replaces QMediaPlayer (avoids Qt6 same-URL no-op) and shows pill
             win._manual_reconnect()
+            self.assertIsNot(win._player, first_player)
             self.assertEqual(win._canvas._badge_label, "Reconnecting")
             pm_reconn = win._canvas.grab()
             self.assertFalse(pm_reconn.isNull())
