@@ -47,6 +47,12 @@ from .kwin import (
     request_window_position,
     set_blur_behind,
 )
+from .sensors import (
+    SensorPoller,
+    SensorReading,
+    derive_status_url,
+    extract_baby_uid,
+)
 from .settings_dialog import SettingsDialog
 from .video_canvas import VideoCanvas
 
@@ -238,6 +244,11 @@ class NanitPipWindow(QWidget):
         self._demo_timer = QTimer(self)
         self._demo_timer.setInterval(66)  # ~15 fps
         self._demo_timer.timeout.connect(self._on_demo_tick)
+
+        # Live temperature & humidity poller (nanit-web /api/status)
+        self._latest_reading: SensorReading | None = None
+        self._sensor_poller = SensorPoller(self)
+        self._sensor_poller.reading_updated.connect(self._on_sensor_reading)
 
         # System tray icon
         self._tray: QSystemTrayIcon | None = None
@@ -624,6 +635,8 @@ class NanitPipWindow(QWidget):
         self._has_received_frame = False
         self._last_frame_at = 0.0
 
+        self._restart_sensor_polling()
+
         if self._config.demo_mode:
             self._canvas.set_status("", warning=False, live=True)
             self._demo_timer.start()
@@ -736,12 +749,52 @@ class NanitPipWindow(QWidget):
             secs = math.floor(elapsed)
             self._canvas.set_status(f"Feed frozen ({secs}s) — waiting...", warning=True, live=False)
 
+    # ------------------------------------------------------------------ Live sensors
+    def _restart_sensor_polling(self) -> None:
+        self._sensor_poller.stop()
+        self._latest_reading = None
+        if not self._config.show_sensors:
+            self._canvas.set_sensor_text("")
+            return
+        if self._config.demo_mode:
+            self._latest_reading = SensorReading(temperature_c=20.6, humidity=48.0)
+            self._refresh_sensor_badge()
+            return
+        status_url = derive_status_url(self._config.stream_url, self._config.api_url)
+        if not status_url:
+            self._canvas.set_sensor_text("")
+            return
+        self._canvas.set_sensor_text("")
+        self._sensor_poller.configure(
+            status_url,
+            preferred_uid=extract_baby_uid(self._config.stream_url),
+        )
+
+    def _on_sensor_reading(self, reading: SensorReading | None) -> None:
+        self._latest_reading = reading
+        self._refresh_sensor_badge()
+
+    def _refresh_sensor_badge(self) -> None:
+        if not self._config.show_sensors or self._latest_reading is None:
+            self._canvas.set_sensor_text("")
+            return
+        self._canvas.set_sensor_text(
+            self._latest_reading.format_badge(self._config.temperature_unit)
+        )
+
+    def _set_show_sensors(self, enabled: bool) -> None:
+        self._config.show_sensors = bool(enabled)
+        self._config.save()
+        self._restart_sensor_polling()
+
     # ------------------------------------------------------------------ Settings & menus
     def open_settings(self) -> None:
         dlg = SettingsDialog(self._config, self)
         dlg.opacity_changed.connect(self._apply_surface_opacity)
         if dlg.exec() == SettingsDialog.DialogCode.Accepted:
             old_url = self._config.stream_url
+            old_api_url = self._config.api_url
+            old_show_sensors = self._config.show_sensors
             old_demo = self._config.demo_mode
             dlg.apply_to_config(self._config)
             self._config.save()
@@ -753,6 +806,13 @@ class NanitPipWindow(QWidget):
             if self._config.stream_url != old_url or self._config.demo_mode != old_demo:
                 self._did_initial_aspect_snap = False
                 self.start_feed()
+            elif (
+                self._config.api_url != old_api_url
+                or self._config.show_sensors != old_show_sensors
+            ):
+                self._restart_sensor_polling()
+            else:
+                self._refresh_sensor_badge()
         else:
             # Revert live opacity preview if user cancelled
             self._apply_surface_opacity(self._config.opacity)
@@ -774,6 +834,11 @@ class NanitPipWindow(QWidget):
         act_aspect.setCheckable(True)
         act_aspect.setChecked(self._config.lock_aspect_ratio)
         act_aspect.triggered.connect(self._set_lock_aspect_ratio)
+
+        act_sensors = menu.addAction("Show Temp & Humidity")
+        act_sensors.setCheckable(True)
+        act_sensors.setChecked(self._config.show_sensors)
+        act_sensors.triggered.connect(self._set_show_sensors)
 
         menu.addSeparator()
 
@@ -983,6 +1048,7 @@ class NanitPipWindow(QWidget):
             self._finalize_quit()
 
     def _finalize_quit(self) -> None:
+        self._sensor_poller.stop()
         self._player.stop()
         self._demo_timer.stop()
         if self._tray is not None:

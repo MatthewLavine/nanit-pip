@@ -28,6 +28,12 @@ from nanit_pip.kwin import (
     _build_arm_placement_js,
     _build_kwin_js,
 )
+from nanit_pip.sensors import (
+    SensorReading,
+    derive_status_url,
+    extract_baby_uid,
+    parse_status_payload,
+)
 from nanit_pip.settings_dialog import SettingsDialog
 
 
@@ -56,6 +62,9 @@ class NanitPipTests(unittest.TestCase):
             cfg_path = Path(td) / "config.json"
             cfg = AppConfig(
                 stream_url="rtmp://192.168.1.100:1935/local/baby123",
+                api_url="http://192.168.1.100:8085",
+                show_sensors=True,
+                temperature_unit="C",
                 crop=CropRect(x=0.25, y=0.15, w=0.5, h=0.6),
                 always_on_top=True,
                 on_all_desktops=False,
@@ -72,6 +81,9 @@ class NanitPipTests(unittest.TestCase):
             cfg.save(cfg_path)
             loaded = AppConfig.load(cfg_path)
             self.assertEqual(loaded.stream_url, cfg.stream_url)
+            self.assertEqual(loaded.api_url, "http://192.168.1.100:8085")
+            self.assertTrue(loaded.show_sensors)
+            self.assertEqual(loaded.temperature_unit, "C")
             self.assertEqual(loaded.crop, CropRect(0.25, 0.15, 0.5, 0.6))
             self.assertEqual((loaded.window_x, loaded.window_y), (1420, 84))
             self.assertAlmostEqual(loaded.opacity, 0.75, places=4)
@@ -157,6 +169,48 @@ class NanitPipTests(unittest.TestCase):
             ):
                 self.assertEqual(_icon_asset_path(), icon_file)
 
+    def test_sensor_url_derivation_and_payload_parsing(self) -> None:
+        self.assertEqual(
+            derive_status_url("rtmp://192.168.1.50:1935/local/abc12345"),
+            "http://192.168.1.50:8080/api/status",
+        )
+        self.assertEqual(
+            derive_status_url("http://192.168.1.50:8085/api/stream/hls/abc12345/playlist.m3u8"),
+            "http://192.168.1.50:8085/api/status",
+        )
+        self.assertEqual(
+            derive_status_url("rtmp://192.168.1.50:1935/local/abc12345", "https://nanit.local"),
+            "https://nanit.local/api/status",
+        )
+        self.assertEqual(derive_status_url("/tmp/local_video.flv"), "")
+
+        self.assertEqual(
+            extract_baby_uid("rtmp://192.168.1.50:1935/local/abc12345"),
+            "abc12345",
+        )
+        self.assertEqual(
+            extract_baby_uid("http://192.168.1.50:8080/api/stream/hls/abc12345/playlist.m3u8"),
+            "abc12345",
+        )
+
+        payload = (
+            '{"timestamp": 1735329000, "babies": ['
+            '{"uid": "other1", "temperature": 18.0, "humidity": 40.0},'
+            '{"uid": "abc12345", "temperature": 21.0, "humidity": 49.6, "is_night": true}'
+            "]}"
+        )
+        reading = parse_status_payload(payload, preferred_uid="abc12345")
+        assert reading is not None
+        self.assertEqual(reading.baby_uid, "abc12345")
+        self.assertAlmostEqual(reading.temperature_c or 0.0, 21.0, places=2)
+        self.assertAlmostEqual(reading.humidity or 0.0, 49.6, places=2)
+        self.assertEqual(reading.format_badge("F"), "69.8°F · 50%")
+        self.assertEqual(reading.format_badge("C"), "21.0°C · 50%")
+
+        # Invalid/zero sensor readings are omitted cleanly
+        self.assertEqual(SensorReading(temperature_c=0.0, humidity=0.0).format_badge("F"), "")
+        self.assertIsNone(parse_status_payload("not-json"))
+
     def test_window_crop_aspect_opacity_and_playback_options(self) -> None:
         cfg = AppConfig(
             demo_mode=True,
@@ -205,15 +259,23 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual(win.height(), 450)
         self.assertLessEqual(abs(win.width() - round(450 * crop_aspect)), 1)
 
+        # Demo mode populates sensor badge and respects unit changes
+        self.assertIn("°F", win._canvas._sensor_text)
+        self.assertIn("%", win._canvas._sensor_text)
+        win._on_sensor_reading(SensorReading(temperature_c=20.0, humidity=52.0))
+        self.assertEqual(win._canvas._sensor_text, "68.0°F · 52%")
+
         # Settings dialog live preview signal & apply
         dlg = SettingsDialog(cfg, win)
         seen: list[float] = []
         dlg.opacity_changed.connect(seen.append)
         dlg.opacity_slider.setValue(85)
+        dlg.unit_combo.setCurrentIndex(1)
         self.assertTrue(seen)
         self.assertAlmostEqual(seen[-1], 0.85, places=4)
         dlg.apply_to_config(cfg)
         self.assertAlmostEqual(cfg.opacity, 0.85, places=4)
+        self.assertEqual(cfg.temperature_unit, "C")
 
 
 if __name__ == "__main__":

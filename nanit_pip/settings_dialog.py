@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -47,6 +48,21 @@ class SettingsDialog(QDialog):
         self.demo_cb = QCheckBox("Use built-in Demo Nursery Feed (for testing crop and PiP)")
         self.demo_cb.setChecked(config.demo_mode)
         form.addRow("", self.demo_cb)
+
+        self.api_url_edit = QLineEdit(config.api_url)
+        self.api_url_edit.setPlaceholderText("Auto from stream URL (e.g. http://host:8080)")
+        form.addRow("Nanit Web API:", self.api_url_edit)
+
+        sensor_row = QHBoxLayout()
+        self.show_sensors_cb = QCheckBox("Show temp & humidity")
+        self.show_sensors_cb.setChecked(config.show_sensors)
+        self.unit_combo = QComboBox()
+        self.unit_combo.addItems(["°F", "°C"])
+        self.unit_combo.setCurrentIndex(1 if config.temperature_unit == "C" else 0)
+        sensor_row.addWidget(self.show_sensors_cb)
+        sensor_row.addStretch()
+        sensor_row.addWidget(self.unit_combo)
+        form.addRow("Sensors:", sensor_row)
 
         self.always_on_top_cb = QCheckBox("Display over other windows (KWin Keep Above)")
         self.always_on_top_cb.setChecked(config.always_on_top)
@@ -117,6 +133,9 @@ class SettingsDialog(QDialog):
 
     def apply_to_config(self, config: AppConfig) -> None:
         config.stream_url = self.url_edit.text().strip()
+        config.api_url = self.api_url_edit.text().strip()
+        config.show_sensors = self.show_sensors_cb.isChecked()
+        config.temperature_unit = "C" if self.unit_combo.currentIndex() == 1 else "F"
         config.demo_mode = self.demo_cb.isChecked()
         config.always_on_top = self.always_on_top_cb.isChecked()
         config.on_all_desktops = self.all_desktops_cb.isChecked()
