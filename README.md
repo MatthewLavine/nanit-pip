@@ -21,6 +21,7 @@ Floating Picture-in-Picture viewer for Nanit baby monitor streams, built with Py
 - **Crib cropping & aspect lock** — Drag a box around the crib; resizing keeps the cropped aspect ratio.
 - **Remembers layout** — Restores size, crop, and window position cleanly without jumping.
 - **Fast start & watchdog** — Low-probe RTMP startup, frozen-feed warning, and automatic reconnect.
+- **Live room sensors** — Polls `nanit-web` for temperature (°F/°C) and humidity as a corner badge.
 - **System tray** — Toggle visibility instantly while keeping the stream warm.
 
 ## Setup

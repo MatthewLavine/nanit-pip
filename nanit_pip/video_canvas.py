@@ -45,6 +45,7 @@ class VideoCanvas(QWidget):
         self._status_text = "Not connected"
         self._status_is_warning = False
         self._show_live_badge = False
+        self._sensor_text = ""
 
         # Interactive crop drag state
         self._drag_mode: str | None = (
@@ -98,6 +99,11 @@ class VideoCanvas(QWidget):
     def set_opacity(self, opacity: float) -> None:
         self._opacity = max(0.2, min(1.0, float(opacity)))
         self.update()
+
+    def set_sensor_text(self, text: str) -> None:
+        if self._sensor_text != text:
+            self._sensor_text = text
+            self.update()
 
     def set_status(self, text: str, *, warning: bool = False, live: bool = False) -> None:
         self._status_text = text
@@ -233,6 +239,7 @@ class VideoCanvas(QWidget):
         p.setOpacity(1.0)
         if not self._crop_mode:
             self._paint_status_badge(p, w_rect)
+            self._paint_sensor_badge(p, w_rect)
 
         # Subtle crisp outer border so floating window is always legible over dark apps
         p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
@@ -352,6 +359,25 @@ class VideoCanvas(QWidget):
             p.setPen(QPen(QColor(0, 0, 0, 140), 1))
             p.setBrush(QColor(34, 197, 94, 215))
             p.drawEllipse(QPointF(14, 14), 4.0, 4.0)
+
+    def _paint_sensor_badge(self, p: QPainter, w_rect: QRectF) -> None:
+        if not self._sensor_text:
+            return
+        font = QFont()
+        font.setPointSize(9)
+        font.setBold(True)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(self._sensor_text) + 18
+        th = fm.height() + 8
+        if tw > w_rect.width() - 36:
+            return
+        pill = QRectF(w_rect.right() - tw - 10, 8, tw, th)
+        p.setPen(QPen(QColor(148, 163, 184, 75), 1.0))
+        p.setBrush(QColor(15, 23, 42, 190))
+        p.drawRoundedRect(pill, 6, 6)
+        p.setPen(QColor(226, 232, 240))
+        p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._sensor_text)
 
     # ------------------------------------------------------------------ mouse events
     def mousePressEvent(self, event: QMouseEvent) -> None:

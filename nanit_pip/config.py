@@ -38,6 +38,9 @@ class CropRect:
 @dataclass
 class AppConfig:
     stream_url: str = ""
+    api_url: str = ""
+    show_sensors: bool = True
+    temperature_unit: str = "F"
     crop: CropRect = field(default_factory=CropRect)
     always_on_top: bool = True
     on_all_desktops: bool = True
@@ -79,8 +82,14 @@ class AppConfig:
         window_x = int(raw_x) if isinstance(raw_x, (int, float)) else None
         window_y = int(raw_y) if isinstance(raw_y, (int, float)) else None
 
+        raw_unit = str(raw.get("temperature_unit", "F")).upper()
+        temperature_unit = "C" if raw_unit == "C" else "F"
+
         return cls(
             stream_url=str(raw.get("stream_url", "")),
+            api_url=str(raw.get("api_url", "")),
+            show_sensors=bool(raw.get("show_sensors", True)),
+            temperature_unit=temperature_unit,
             crop=crop,
             always_on_top=bool(raw.get("always_on_top", True)),
             on_all_desktops=bool(raw.get("on_all_desktops", True)),
