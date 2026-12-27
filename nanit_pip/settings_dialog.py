@@ -54,7 +54,7 @@ class SettingsDialog(QDialog):
         form.addRow("Nanit Web API:", self.api_url_edit)
 
         sensor_row = QHBoxLayout()
-        self.show_sensors_cb = QCheckBox("Show temp & humidity")
+        self.show_sensors_cb = QCheckBox("Show temp and humidity")
         self.show_sensors_cb.setChecked(config.show_sensors)
         self.unit_combo = QComboBox()
         self.unit_combo.addItems(["°F", "°C"])

@@ -834,7 +834,7 @@ class NanitPipWindow(QWidget):
         act_aspect.setChecked(self._config.lock_aspect_ratio)
         act_aspect.triggered.connect(self._set_lock_aspect_ratio)
 
-        act_sensors = menu.addAction("Show Temp & Humidity")
+        act_sensors = menu.addAction("Show Temp and Humidity")
         act_sensors.setCheckable(True)
         act_sensors.setChecked(self._config.show_sensors)
         act_sensors.triggered.connect(self._set_show_sensors)
