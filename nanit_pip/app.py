@@ -223,12 +223,7 @@ class NanitPipWindow(QWidget):
         self._sink = QVideoSink(self)
         self._sink.videoFrameChanged.connect(self._on_video_frame)
 
-        self._player = QMediaPlayer(self)
-        self._player.setAudioOutput(self._audio)
-        self._player.setVideoSink(self._sink)
-        self._apply_playback_options(fast_probe=True)
-        self._player.errorOccurred.connect(self._on_player_error)
-        self._player.mediaStatusChanged.connect(self._on_media_status)
+        self._player = self._create_player()
 
         # Reconnect timer & stale-frame watchdog
         self._reconnect_timer = QTimer(self)
@@ -627,10 +622,46 @@ class NanitPipWindow(QWidget):
         self._apply_surface_opacity(self._config.opacity)
 
     # ------------------------------------------------------------------ Stream playback
+    def _create_player(self, *, fast_probe: bool = True) -> QMediaPlayer:
+        player = QMediaPlayer(self)
+        player.setAudioOutput(self._audio)
+        player.setVideoSink(self._sink)
+        opts = QPlaybackOptions()
+        # Use a small probe size (32 KB vs FFmpeg's 5 MB default) so live RTMP/FLV
+        # streams begin decoding on the first keyframe instead of waiting ~5s.
+        opts.setProbeSize(32768 if fast_probe else 131072)
+        opts.setNetworkTimeout(8000)
+        player.setPlaybackOptions(opts)
+        player.errorOccurred.connect(self._on_player_error)
+        player.mediaStatusChanged.connect(self._on_media_status)
+        return player
+
+    def _reset_player(self, *, fast_probe: bool = True) -> None:
+        """Tear down the current QMediaPlayer so reconnecting opens a fresh socket/demuxer.
+
+        Qt6's QMediaPlayer.setSource() is a no-op when given the same URL, which causes
+        stop()+play() on live RTMP streams to fail trying to seek to pos 0 instead of
+        reconnecting.
+        """
+        old = self._player
+        try:
+            old.errorOccurred.disconnect(self._on_player_error)
+        except RuntimeError:
+            pass
+        try:
+            old.mediaStatusChanged.disconnect(self._on_media_status)
+        except RuntimeError:
+            pass
+        old.stop()
+        old.setSource(QUrl())
+        old.setVideoSink(None)
+        old.setAudioOutput(None)
+        old.deleteLater()
+        self._player = self._create_player(fast_probe=fast_probe)
+
     def start_feed(self, *, reconnecting: bool = False) -> None:
         self._reconnect_timer.stop()
         self._demo_timer.stop()
-        self._player.stop()
         self._reconnect_attempt = 0
         self._has_received_frame = False
         self._last_frame_at = 0.0
@@ -638,12 +669,14 @@ class NanitPipWindow(QWidget):
         self._restart_sensor_polling()
 
         if self._config.demo_mode:
+            self._reset_player()
             self._canvas.set_status("", warning=False, live=True)
             self._demo_timer.start()
             self._on_demo_tick()
             return
 
         if not self._config.stream_url:
+            self._reset_player()
             self._canvas.clear_frame()
             self._canvas.set_status(
                 "No stream URL configured.\n\n"
@@ -656,20 +689,12 @@ class NanitPipWindow(QWidget):
 
         self._connect_stream(reconnecting=reconnecting)
 
-    def _apply_playback_options(self, *, fast_probe: bool = True) -> None:
-        opts = QPlaybackOptions()
-        # Use a small probe size (32 KB vs FFmpeg's 5 MB default) so live RTMP/FLV
-        # streams begin decoding on the first keyframe instead of waiting ~5s.
-        opts.setProbeSize(32768 if fast_probe else 131072)
-        opts.setNetworkTimeout(8000)
-        self._player.setPlaybackOptions(opts)
-
     def _connect_stream(self, *, reconnecting: bool = False) -> None:
         if self._config.demo_mode or not self._config.stream_url:
             return
-        self._player.stop()
-        # On repeated errors, relax probe size slightly in case a stream needs larger headers
-        self._apply_playback_options(fast_probe=(self._reconnect_attempt < 2))
+        # Always recreate the player so FFmpeg opens a brand-new live RTMP connection.
+        # On repeated errors, relax probe size slightly in case a stream needs larger headers.
+        self._reset_player(fast_probe=(self._reconnect_attempt < 2))
         self._stream_started_at = time.monotonic()
         self._last_frame_at = 0.0
         if reconnecting or self._reconnect_attempt > 0:
