@@ -654,8 +654,8 @@ class NanitPipWindow(QWidget):
             pass
         old.stop()
         old.setSource(QUrl())
-        old.setVideoSink(None)
-        old.setAudioOutput(None)
+        old.setVideoSink(None)  # type: ignore[arg-type]
+        old.setAudioOutput(None)  # type: ignore[arg-type]
         old.deleteLater()
         self._player = self._create_player(fast_probe=fast_probe)
 
