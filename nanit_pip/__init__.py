@@ -3,4 +3,4 @@
 APP_ID = "io.github.nanit_pip"
 APP_NAME = "Nanit PiP"
 REPO_URL = "https://github.com/MatthewLavine/nanit-pip"
-__version__ = "0.2.1"
+__version__ = "0.2.2"
