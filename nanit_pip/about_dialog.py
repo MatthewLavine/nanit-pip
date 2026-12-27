@@ -9,7 +9,9 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -22,21 +24,23 @@ class AboutDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(f"About {APP_NAME}")
         self.setWindowIcon(icon)
-        self.setMinimumWidth(360)
 
         root = QVBoxLayout(self)
-        root.setSpacing(12)
+        root.setContentsMargins(18, 18, 18, 16)
+        root.setSpacing(14)
+        root.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
         header = QHBoxLayout()
-        header.setSpacing(14)
+        header.setSpacing(16)
 
         icon_label = QLabel()
-        icon_label.setPixmap(icon.pixmap(56, 56))
-        icon_label.setAlignment(Qt.AlignmentFlag.AlignTop)
-        header.addWidget(icon_label)
+        icon_label.setPixmap(icon.pixmap(64, 64))
+        icon_label.setFixedSize(64, 64)
+        icon_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        header.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignTop)
 
         info = QVBoxLayout()
-        info.setSpacing(4)
+        info.setSpacing(6)
 
         title = QLabel(f"<b>{APP_NAME}</b> &nbsp;v{__version__}")
         title.setStyleSheet("font-size: 15px;")
@@ -47,6 +51,8 @@ class AboutDialog(QDialog):
             "with interactive crib cropping and KDE Plasma 6 Wayland integration."
         )
         desc.setWordWrap(True)
+        desc.setMinimumWidth(340)
+        desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         info.addWidget(desc)
 
         self.links_label = QLabel(
@@ -70,3 +76,4 @@ class AboutDialog(QDialog):
         buttons.addButton(open_btn, QDialogButtonBox.ButtonRole.ActionRole)
         buttons.rejected.connect(self.accept)
         root.addWidget(buttons)
+        self.adjustSize()

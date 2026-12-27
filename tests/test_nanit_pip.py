@@ -338,6 +338,8 @@ class NanitPipTests(unittest.TestCase):
         self.assertIn(REPO_URL, dlg.links_label.text())
         self.assertTrue(dlg.links_label.openExternalLinks())
         self.assertIn("Nanit PiP", dlg.windowTitle())
+        self.assertGreaterEqual(dlg.sizeHint().width(), 420)
+        self.assertGreaterEqual(dlg.sizeHint().height(), 160)
 
 
 if __name__ == "__main__":
