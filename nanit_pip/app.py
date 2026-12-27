@@ -377,13 +377,13 @@ class NanitPipWindow(QWidget):
         self._tray = tray
 
     def _setup_shortcuts(self) -> None:
-        QShortcut(QKeySequence("T"), self, activated=self._toggle_always_on_top)
-        QShortcut(QKeySequence("C"), self, activated=self._toggle_crop_mode)
-        QShortcut(QKeySequence("M"), self, activated=self._toggle_mute)
-        QShortcut(QKeySequence("R"), self, activated=self._manual_reconnect)
-        QShortcut(QKeySequence("S"), self, activated=self.open_settings)
-        QShortcut(QKeySequence("Escape"), self, activated=self._cancel_crop_mode)
-        QShortcut(QKeySequence("Q"), self, activated=self._quit_app)
+        QShortcut(QKeySequence("T"), self, self._toggle_always_on_top)
+        QShortcut(QKeySequence("C"), self, self._toggle_crop_mode)
+        QShortcut(QKeySequence("M"), self, self._toggle_mute)
+        QShortcut(QKeySequence("R"), self, self._manual_reconnect)
+        QShortcut(QKeySequence("S"), self, self.open_settings)
+        QShortcut(QKeySequence("Escape"), self, self._cancel_crop_mode)
+        QShortcut(QKeySequence("Q"), self, self._quit_app)
 
     def _sync_controls_from_config(self) -> None:
         self._pin_btn.setChecked(self._config.always_on_top)

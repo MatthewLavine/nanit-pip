@@ -14,21 +14,36 @@ import os
 import tempfile
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from PySide6.QtCore import ClassInfo, QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QRegion, QWindow
 
+shiboken6: Any
 try:
-    import shiboken6
-except ImportError:
-    shiboken6 = None  # type: ignore[assignment]
+    import shiboken6 as _shiboken6
 
-try:
-    from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+    shiboken6 = _shiboken6
 except ImportError:
-    QDBusConnection = None  # type: ignore[assignment]
-    QDBusInterface = None  # type: ignore[assignment]
-    QDBusMessage = None  # type: ignore[assignment]
+    shiboken6 = None
+
+QDBusConnection: Any
+QDBusInterface: Any
+QDBusMessage: Any
+try:
+    from PySide6.QtDBus import (
+        QDBusConnection as _QDBusConnection,
+        QDBusInterface as _QDBusInterface,
+        QDBusMessage as _QDBusMessage,
+    )
+
+    QDBusConnection = _QDBusConnection
+    QDBusInterface = _QDBusInterface
+    QDBusMessage = _QDBusMessage
+except ImportError:
+    QDBusConnection = None
+    QDBusInterface = None
+    QDBusMessage = None
 
 HAS_QT_DBUS = QDBusConnection is not None
 
@@ -36,7 +51,7 @@ DBUS_POS_PATH = "/NanitPip/Position"
 DBUS_POS_INTERFACE = "io.github.nanit_pip.Position"
 
 
-@ClassInfo({"D-Bus Interface": DBUS_POS_INTERFACE})
+@ClassInfo({"D-Bus Interface": DBUS_POS_INTERFACE})  # type: ignore[call-arg, operator]
 class KWinPositionReceiver(QObject):
     """Receives window (x, y) coordinates pushed back from KWin via callDBus."""
 

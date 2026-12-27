@@ -11,7 +11,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_FFMPEG_DISABLE_ENCODER_PROBE", "1")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
@@ -28,6 +28,10 @@ from nanit_pip.settings_dialog import SettingsDialog
 
 
 class NanitPipTests(unittest.TestCase):
+    _tmp_xdg: tempfile.TemporaryDirectory[str]
+    _prev_xdg: str | None
+    _app: QCoreApplication
+
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp_xdg = tempfile.TemporaryDirectory()
