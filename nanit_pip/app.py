@@ -807,8 +807,7 @@ class NanitPipWindow(QWidget):
                 self._did_initial_aspect_snap = False
                 self.start_feed()
             elif (
-                self._config.api_url != old_api_url
-                or self._config.show_sensors != old_show_sensors
+                self._config.api_url != old_api_url or self._config.show_sensors != old_show_sensors
             ):
                 self._restart_sensor_polling()
             else:
