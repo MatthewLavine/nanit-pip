@@ -355,10 +355,32 @@ class VideoCanvas(QWidget):
             p.setPen(QColor(255, 255, 255))
             p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._status_text)
         elif self._show_live_badge:
-            # Tiny unobtrusive green dot in top-left corner to indicate live frames
-            p.setPen(QPen(QColor(0, 0, 0, 140), 1))
-            p.setBrush(QColor(34, 197, 94, 215))
-            p.drawEllipse(QPointF(14, 14), 4.0, 4.0)
+            label = "Live"
+            font = QFont()
+            font.setPointSize(9)
+            font.setBold(True)
+            p.setFont(font)
+            fm = p.fontMetrics()
+            text_w = fm.horizontalAdvance(label)
+            dot_r = 3.5
+            pad_x = 8.0
+            gap = 6.0
+            pill_w = pad_x + dot_r * 2 + gap + text_w + pad_x
+            th = fm.height() + 8
+            pill = QRectF(10, 8, pill_w, th)
+            p.setPen(QPen(QColor(148, 163, 184, 75), 1.0))
+            p.setBrush(QColor(15, 23, 42, 190))
+            p.drawRoundedRect(pill, 6, 6)
+
+            dot_cx = pill.left() + pad_x + dot_r
+            dot_cy = pill.center().y()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(34, 197, 94))
+            p.drawEllipse(QPointF(dot_cx, dot_cy), dot_r, dot_r)
+
+            text_rect = QRectF(dot_cx + dot_r + gap, pill.top(), text_w + 2, pill.height())
+            p.setPen(QColor(226, 232, 240))
+            p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
 
     def _paint_sensor_badge(self, p: QPainter, w_rect: QRectF) -> None:
         if not self._sensor_text:
@@ -370,7 +392,8 @@ class VideoCanvas(QWidget):
         fm = p.fontMetrics()
         tw = fm.horizontalAdvance(self._sensor_text) + 18
         th = fm.height() + 8
-        if tw > w_rect.width() - 36:
+        left_reserve = 78 if self._show_live_badge else 28
+        if tw > w_rect.width() - left_reserve:
             return
         pill = QRectF(w_rect.right() - tw - 10, 8, tw, th)
         p.setPen(QPen(QColor(148, 163, 184, 75), 1.0))
