@@ -299,6 +299,36 @@ class NanitPipTests(unittest.TestCase):
         self.assertAlmostEqual(cfg.opacity, 0.85, places=4)
         self.assertEqual(cfg.temperature_unit, "C")
 
+    def test_connecting_and_reconnecting_badges(self) -> None:
+        cfg = AppConfig(
+            stream_url="rtmp://192.168.1.50:1935/local/abc12345",
+            demo_mode=False,
+            show_sensors=False,
+        )
+        with (
+            mock.patch("nanit_pip.app.QMediaPlayer.setSource"),
+            mock.patch("nanit_pip.app.QMediaPlayer.play"),
+        ):
+            win = NanitPipWindow(cfg)
+            self.addCleanup(win.close)
+            win.show()
+            self._app.processEvents()
+
+            # Startup shows "Connecting" pill
+            self.assertEqual(win._canvas._badge_label, "Connecting")
+            pm_conn = win._canvas.grab()
+            self.assertFalse(pm_conn.isNull())
+
+            # Manual reconnect shows "Reconnecting" pill
+            win._manual_reconnect()
+            self.assertEqual(win._canvas._badge_label, "Reconnecting")
+            pm_reconn = win._canvas.grab()
+            self.assertFalse(pm_reconn.isNull())
+
+            # Receiving live status switches back to "Live"
+            win._canvas.set_status("", warning=False, live=True)
+            self.assertEqual(win._canvas._badge_label, "Live")
+
 
 if __name__ == "__main__":
     unittest.main()

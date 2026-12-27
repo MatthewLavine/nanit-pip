@@ -627,7 +627,7 @@ class NanitPipWindow(QWidget):
         self._apply_surface_opacity(self._config.opacity)
 
     # ------------------------------------------------------------------ Stream playback
-    def start_feed(self) -> None:
+    def start_feed(self, *, reconnecting: bool = False) -> None:
         self._reconnect_timer.stop()
         self._demo_timer.stop()
         self._player.stop()
@@ -654,7 +654,7 @@ class NanitPipWindow(QWidget):
             )
             return
 
-        self._connect_stream()
+        self._connect_stream(reconnecting=reconnecting)
 
     def _apply_playback_options(self, *, fast_probe: bool = True) -> None:
         opts = QPlaybackOptions()
@@ -664,7 +664,7 @@ class NanitPipWindow(QWidget):
         opts.setNetworkTimeout(8000)
         self._player.setPlaybackOptions(opts)
 
-    def _connect_stream(self) -> None:
+    def _connect_stream(self, *, reconnecting: bool = False) -> None:
         if self._config.demo_mode or not self._config.stream_url:
             return
         self._player.stop()
@@ -672,14 +672,29 @@ class NanitPipWindow(QWidget):
         self._apply_playback_options(fast_probe=(self._reconnect_attempt < 2))
         self._stream_started_at = time.monotonic()
         self._last_frame_at = 0.0
-        self._canvas.set_status("Connecting to Nanit stream...", warning=False, live=False)
+        if reconnecting or self._reconnect_attempt > 0:
+            self._canvas.set_status(
+                "Reconnecting to Nanit stream...",
+                warning=False,
+                live=False,
+                badge="Reconnecting",
+                badge_color=QColor(245, 158, 11),
+            )
+        else:
+            self._canvas.set_status(
+                "Connecting to Nanit stream...",
+                warning=False,
+                live=False,
+                badge="Connecting",
+                badge_color=QColor(56, 189, 248),
+            )
         url = QUrl.fromUserInput(self._config.stream_url)
         self._player.setSource(url)
         self._player.play()
 
     def _manual_reconnect(self) -> None:
         self._reconnect_attempt = 0
-        self.start_feed()
+        self.start_feed(reconnecting=True)
 
     def _schedule_reconnect(self, reason: str) -> None:
         if self._config.demo_mode or not self._config.stream_url:
