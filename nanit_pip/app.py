@@ -18,7 +18,9 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtMultimedia import (
+    QAudioDevice,
     QAudioOutput,
+    QMediaDevices,
     QMediaPlayer,
     QPlaybackOptions,
     QVideoFrame,
@@ -139,6 +141,12 @@ def load_app_icon() -> QIcon:
     return QIcon(pm)
 
 
+def _audio_device_id(device: QAudioDevice) -> bytes:
+    if device.isNull():
+        return b""
+    return bytes(device.id().data())
+
+
 class NanitPipWindow(QWidget):
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -217,7 +225,14 @@ class NanitPipWindow(QWidget):
         self._pos_query_timer.timeout.connect(self._capture_window_position)
 
         # Media player & audio
+        self._media_devices = QMediaDevices(self)
+        self._media_devices.audioOutputsChanged.connect(self._on_audio_outputs_changed)
+
+        default_audio = QMediaDevices.defaultAudioOutput()
+        self._last_default_audio_id = _audio_device_id(default_audio)
         self._audio = QAudioOutput(self)
+        if not default_audio.isNull():
+            self._audio.setDevice(default_audio)
         self._audio.setMuted(self._config.muted)
         self._audio.setVolume(self._config.volume)
 
@@ -546,6 +561,35 @@ class NanitPipWindow(QWidget):
         self._apply_kwin_state()
 
     # ------------------------------------------------------------------ Audio controls
+    def _on_audio_outputs_changed(self) -> None:
+        self._sync_audio_output_device()
+
+    def _sync_audio_output_device(self) -> None:
+        """Follow system default audio output changes (e.g., PipeWire/Plasma switches).
+
+        Qt 6's PipeWire backend pins QAudioOutput to the device active at creation time
+        (node.dont-reconnect = true), so rebind explicitly whenever the default output
+        changes or the currently bound device disappears.
+        """
+        default_out = QMediaDevices.defaultAudioOutput()
+        if default_out.isNull():
+            return
+        default_id = _audio_device_id(default_out)
+        current_id = _audio_device_id(self._audio.device())
+        available_ids = {_audio_device_id(d) for d in QMediaDevices.audioOutputs()}
+
+        default_changed = default_id != self._last_default_audio_id
+        current_missing = (
+            bool(current_id) and bool(available_ids) and current_id not in available_ids
+        )
+        current_unset = not current_id
+
+        self._last_default_audio_id = default_id
+        if (default_changed or current_missing or current_unset) and current_id != default_id:
+            self._audio.setDevice(default_out)
+            self._audio.setMuted(self._config.muted)
+            self._audio.setVolume(self._config.volume)
+
     def _on_mute_clicked(self, checked: bool) -> None:
         self._set_muted(checked)
 
@@ -555,12 +599,15 @@ class NanitPipWindow(QWidget):
     def _set_muted(self, muted: bool) -> None:
         self._config.muted = bool(muted)
         self._config.save()
+        if not self._config.muted:
+            self._sync_audio_output_device()
         self._sync_controls_from_config()
 
     def _on_volume_changed(self, value: int) -> None:
         self._config.volume = max(0.0, min(1.0, value / 100.0))
         if self._config.muted and value > 0:
             self._config.muted = False
+            self._sync_audio_output_device()
         self._config.save()
         self._sync_controls_from_config()
 
@@ -697,6 +744,7 @@ class NanitPipWindow(QWidget):
     def _connect_stream(self, *, reconnecting: bool = False) -> None:
         if self._config.demo_mode or not self._config.stream_url:
             return
+        self._sync_audio_output_device()
         # Always recreate the player so FFmpeg opens a brand-new live RTMP connection.
         # On repeated errors, relax probe size slightly in case a stream needs larger headers.
         self._reset_player(fast_probe=(self._reconnect_attempt < 2))
