@@ -68,7 +68,7 @@ class SettingsDialog(QDialog):
         opacity_row = QHBoxLayout()
         self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self.opacity_slider.setRange(40, 100)
-        self.opacity_slider.setValue(int(round(config.opacity * 100)))
+        self.opacity_slider.setValue(round(config.opacity * 100))
         self.opacity_label = QLabel(f"{self.opacity_slider.value()}%")
         self.opacity_label.setMinimumWidth(38)
         self.opacity_slider.valueChanged.connect(self._on_opacity_slider_changed)

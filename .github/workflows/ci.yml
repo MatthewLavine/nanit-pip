@@ -53,6 +53,10 @@ jobs:
             libgl1 \
             libglib2.0-0 \
             libpulse0 \
+            libva2 \
+            libva-drm2 \
+            libva-x11-2 \
+            libvdpau1 \
             libxkbcommon0 \
             libxcb-cursor0 \
             libxcb-icccm4 \

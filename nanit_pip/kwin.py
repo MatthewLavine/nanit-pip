@@ -47,13 +47,13 @@ class KWinPositionReceiver(QObject):
         return bus.baseService() if (self._registered and bus.isConnected()) else ""
 
     @Slot(str)
-    def reportPosition(self, coords: str) -> None:  # noqa: N802
+    def reportPosition(self, coords: str) -> None:
         parts = coords.split(",")
         if len(parts) != 2:
             return
         try:
-            x = int(round(float(parts[0].strip())))
-            y = int(round(float(parts[1].strip())))
+            x = round(float(parts[0].strip()))
+            y = round(float(parts[1].strip()))
         except ValueError:
             return
         self.position_received.emit(x, y)
@@ -92,7 +92,7 @@ def set_blur_behind(window: QWindow | None, enabled: bool) -> bool:
         reg_ptr = shiboken6.getCppPointer(region)[0]
         fn(win_ptr, bool(enabled), reg_ptr)
         return True
-    except Exception:
+    except (OSError, RuntimeError, TypeError, ValueError, IndexError):
         return False
 
 

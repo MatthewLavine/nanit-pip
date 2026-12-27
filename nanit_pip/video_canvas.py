@@ -203,7 +203,7 @@ class VideoCanvas(QWidget):
         return mapping.get(mode or "new", Qt.CursorShape.CrossCursor)
 
     # ------------------------------------------------------------------ painting
-    def paintEvent(self, event) -> None:  # noqa: N802
+    def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -352,7 +352,7 @@ class VideoCanvas(QWidget):
             p.drawEllipse(QPointF(14, 14), 4.0, 4.0)
 
     # ------------------------------------------------------------------ mouse events
-    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+    def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
         if event.button() == Qt.MouseButton.RightButton:
             self.context_menu_requested.emit(event.globalPosition())
@@ -399,7 +399,7 @@ class VideoCanvas(QWidget):
 
         super().mousePressEvent(event)
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
         if self._crop_mode:
             if self._drag_mode is None:
@@ -451,14 +451,14 @@ class VideoCanvas(QWidget):
         self.pointer_activity.emit()
         super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if self._crop_mode and self._drag_mode is not None:
             self._drag_mode = None
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if not self._crop_mode and event.button() == Qt.MouseButton.LeftButton:
             self.double_clicked.emit()
             event.accept()

@@ -7,7 +7,15 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtMultimedia import (
     QAudioOutput,
     QMediaPlayer,
@@ -385,7 +393,7 @@ class NanitPipWindow(QWidget):
         self._mute_btn.setText("Muted" if self._config.muted else "Audio")
 
         self._vol_slider.blockSignals(True)
-        self._vol_slider.setValue(int(round(self._config.volume * 100)))
+        self._vol_slider.setValue(round(self._config.volume * 100))
         self._vol_slider.blockSignals(False)
 
         self._audio.setMuted(self._config.muted)
@@ -398,7 +406,7 @@ class NanitPipWindow(QWidget):
             self._act_mute.setChecked(self._config.muted)
 
     # ------------------------------------------------------------------ KWin Wayland sync
-    def setVisible(self, visible: bool) -> None:  # noqa: N802
+    def setVisible(self, visible: bool) -> None:
         if visible and not self.isVisible():
             pos = self._saved_position()
             if self._kwin_available:
@@ -575,7 +583,7 @@ class NanitPipWindow(QWidget):
         target_w = self._pre_crop_size[0] if self._pre_crop_size else self.width()
         aspect = self._displayed_aspect_ratio()
         if aspect is not None:
-            w, h = self._fit_size_to_aspect(target_w, int(round(target_w / aspect)), aspect, prefer_width=True)
+            w, h = self._fit_size_to_aspect(target_w, round(target_w / aspect), aspect, prefer_width=True)
             self._apply_snapped_size(w, h)
         elif self._pre_crop_size is not None:
             self._apply_snapped_size(*self._pre_crop_size)
@@ -714,7 +722,7 @@ class NanitPipWindow(QWidget):
         if elapsed >= self._config.stale_timeout_sec:
             self._schedule_reconnect("Stream stalled")
         elif self._has_received_frame and elapsed >= 4.0:
-            secs = int(math.floor(elapsed))
+            secs = math.floor(elapsed)
             self._canvas.set_status(
                 f"Feed frozen ({secs}s) — waiting...", warning=True, live=False
             )
@@ -851,7 +859,7 @@ class NanitPipWindow(QWidget):
             h = float(max_h)
             w = h * aspect
 
-        return (max(min_w, int(round(w))), max(min_h, int(round(h))))
+        return (max(min_w, round(w)), max(min_h, round(h)))
 
     def _apply_snapped_size(self, width: int, height: int) -> None:
         self._snapping_aspect = True
@@ -884,8 +892,8 @@ class NanitPipWindow(QWidget):
         prev_w, prev_h = self._last_settled_size
 
         # Already matches aspect ratio within rounding tolerance
-        expected_h = int(round(cur_w / aspect))
-        expected_w = int(round(cur_h * aspect))
+        expected_h = round(cur_w / aspect)
+        expected_w = round(cur_h * aspect)
         if abs(cur_h - expected_h) <= 2 or abs(cur_w - expected_w) <= 2:
             self._last_settled_size = (cur_w, cur_h)
             self._last_resize_edges = None
@@ -1002,7 +1010,7 @@ class NanitPipWindow(QWidget):
             self._config.window_height = self.height()
             self._config.save()
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
+    def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._position_huds()
         if not self._snapping_aspect:
@@ -1010,11 +1018,11 @@ class NanitPipWindow(QWidget):
                 self._aspect_snap_timer.start(100)
             self._resize_save_timer.start(450)
 
-    def enterEvent(self, event) -> None:  # noqa: N802
+    def enterEvent(self, event) -> None:
         super().enterEvent(event)
         self._show_hud()
 
-    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802
+    def leaveEvent(self, event: QEvent) -> None:
         super().leaveEvent(event)
         self._hud_hide_timer.start(900)
         if self._awaiting_move_finish:
@@ -1024,7 +1032,7 @@ class NanitPipWindow(QWidget):
             # Also catches KWin Alt+Drag moves once cursor leaves the PiP window
             self._pos_query_timer.start(600)
 
-    def showEvent(self, event) -> None:  # noqa: N802
+    def showEvent(self, event) -> None:
         super().showEvent(event)
         self._position_huds()
         self._apply_surface_opacity(self._config.opacity)

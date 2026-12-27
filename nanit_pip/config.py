@@ -24,7 +24,7 @@ class CropRect:
     w: float = 1.0
     h: float = 1.0
 
-    def clamped(self, min_size: float = 0.05) -> "CropRect":
+    def clamped(self, min_size: float = 0.05) -> CropRect:
         w = max(min_size, min(1.0, float(self.w)))
         h = max(min_size, min(1.0, float(self.h)))
         x = max(0.0, min(1.0 - w, float(self.x)))
@@ -59,7 +59,7 @@ class AppConfig:
     stale_timeout_sec: int = 10
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "AppConfig":
+    def load(cls, path: Path | None = None) -> AppConfig:
         cfg_path = path or default_config_path()
         if not cfg_path.exists():
             return cls()
