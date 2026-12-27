@@ -31,11 +31,9 @@ QDBusConnection: Any
 QDBusInterface: Any
 QDBusMessage: Any
 try:
-    from PySide6.QtDBus import (
-        QDBusConnection as _QDBusConnection,
-        QDBusInterface as _QDBusInterface,
-        QDBusMessage as _QDBusMessage,
-    )
+    from PySide6.QtDBus import QDBusConnection as _QDBusConnection
+    from PySide6.QtDBus import QDBusInterface as _QDBusInterface
+    from PySide6.QtDBus import QDBusMessage as _QDBusMessage
 
     QDBusConnection = _QDBusConnection
     QDBusInterface = _QDBusInterface
