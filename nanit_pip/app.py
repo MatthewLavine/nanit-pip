@@ -1032,6 +1032,15 @@ class NanitPipWindow(QWidget):
             # Also catches KWin Alt+Drag moves once cursor leaves the PiP window
             self._pos_query_timer.start(600)
 
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        if (
+            not self._kwin_available
+            and self.isVisible()
+            and not self._canvas.is_crop_mode()
+        ):
+            self._pos_query_timer.start(350)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._position_huds()
