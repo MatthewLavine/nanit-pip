@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import time
 from pathlib import Path
 
@@ -99,8 +100,18 @@ QSlider::handle:horizontal {
 """
 
 
+def _icon_asset_path() -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if isinstance(meipass, str):
+            bundled = Path(meipass) / "assets" / f"{APP_ID}.svg"
+            if bundled.exists():
+                return bundled
+    return Path(__file__).resolve().parent.parent / "assets" / f"{APP_ID}.svg"
+
+
 def load_app_icon() -> QIcon:
-    asset_svg = Path(__file__).resolve().parent.parent / "assets" / f"{APP_ID}.svg"
+    asset_svg = _icon_asset_path()
     if asset_svg.exists():
         icon = QIcon(str(asset_svg))
         if not icon.isNull():

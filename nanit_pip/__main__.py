@@ -12,7 +12,7 @@ os.environ.setdefault("QT_FFMPEG_DISABLE_ENCODER_PROBE", "1")
 
 from PySide6.QtWidgets import QApplication
 
-from . import APP_ID, APP_NAME
+from . import APP_ID, APP_NAME, __version__
 from .app import NanitPipWindow, load_app_icon
 from .config import AppConfig
 
@@ -30,6 +30,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--demo",
         action="store_true",
         help="Launch with the built-in animated Demo Nursery Feed (great for testing crop & PiP).",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     return parser.parse_args(argv)
 

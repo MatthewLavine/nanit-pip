@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import os
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -15,8 +18,9 @@ from PySide6.QtCore import QCoreApplication, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
-from nanit_pip import kwin
-from nanit_pip.app import NanitPipWindow
+from nanit_pip import __version__, kwin
+from nanit_pip.__main__ import parse_args
+from nanit_pip.app import NanitPipWindow, _icon_asset_path
 from nanit_pip.config import AppConfig, CropRect
 from nanit_pip.demo import render_demo_frame
 from nanit_pip.kwin import (
@@ -134,6 +138,24 @@ class NanitPipTests(unittest.TestCase):
         img = render_demo_frame(640, 360, now=1.25)
         self.assertFalse(img.isNull())
         self.assertEqual((img.width(), img.height()), (640, 360))
+
+    def test_cli_version_and_frozen_icon_path(self) -> None:
+        buf = io.StringIO()
+        with self.assertRaises(SystemExit) as ctx, redirect_stdout(buf):
+            parse_args(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn(__version__, buf.getvalue())
+
+        with tempfile.TemporaryDirectory() as td:
+            assets_dir = Path(td) / "assets"
+            assets_dir.mkdir()
+            icon_file = assets_dir / "io.github.nanit_pip.svg"
+            icon_file.write_text("<svg/>", encoding="utf-8")
+            with (
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.object(sys, "_MEIPASS", td, create=True),
+            ):
+                self.assertEqual(_icon_asset_path(), icon_file)
 
     def test_window_crop_aspect_opacity_and_playback_options(self) -> None:
         cfg = AppConfig(

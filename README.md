@@ -42,7 +42,9 @@ rtmp://<DOCKER_HOST_IP>:1935/local/<baby_uid>
 
 ### 2. Desktop app
 
-Requires Python 3.10+, PySide6, Qt6 Multimedia (with H.264/AAC FFmpeg codecs), and optionally `kf6-kwindowsystem` for KDE blur. On Fedora (with RPM Fusion):
+Download a prebuilt binary (Linux AppImage / `.tar.gz`, Windows `.exe`, or macOS `.app`) from [Releases](https://github.com/MatthewLavine/nanit-pip/releases), or install from source.
+
+**From source:** requires Python 3.10+, PySide6, Qt6 Multimedia (with H.264/AAC FFmpeg codecs), and optionally `kf6-kwindowsystem` for KDE blur. On Fedora (with RPM Fusion):
 
 ```bash
 sudo dnf install python3-pyside6 qt6-qtmultimedia kf6-kwindowsystem ffmpeg
