@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_FFMPEG_DISABLE_ENCODER_PROBE", "1")
@@ -14,6 +15,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
+from nanit_pip import kwin
 from nanit_pip.app import NanitPipWindow
 from nanit_pip.config import AppConfig, CropRect
 from nanit_pip.demo import render_demo_frame
@@ -105,6 +107,24 @@ class NanitPipTests(unittest.TestCase):
         rec.reportPosition("-50, 200.4")
         rec.reportPosition("invalid")
         self.assertEqual(received, [(1420, 84), (-50, 200)])
+
+    def test_kwin_graceful_when_qtdbus_unavailable(self) -> None:
+        with (
+            mock.patch.object(kwin, "QDBusConnection", None),
+            mock.patch.object(kwin, "QDBusInterface", None),
+            mock.patch.object(kwin, "QDBusMessage", None),
+            mock.patch.object(kwin, "shiboken6", None),
+        ):
+            self.assertFalse(kwin.is_kwin_available())
+            rec = KWinPositionReceiver()
+            self.assertEqual(rec.service_name, "")
+            res = kwin.apply_window_state(
+                resource_class="io.github.nanit_pip",
+                window_title="Nanit PiP",
+                keep_above=True,
+            )
+            self.assertFalse(res.ok)
+            self.assertFalse(kwin.set_blur_behind(None, True))
 
     def test_demo_frame_rendering(self) -> None:
         img = render_demo_frame(640, 360, now=1.25)

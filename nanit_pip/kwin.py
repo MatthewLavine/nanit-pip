@@ -15,10 +15,22 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 
-import shiboken6
 from PySide6.QtCore import ClassInfo, QObject, QTimer, Signal, Slot
-from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
 from PySide6.QtGui import QRegion, QWindow
+
+try:
+    import shiboken6
+except ImportError:
+    shiboken6 = None  # type: ignore[assignment]
+
+try:
+    from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+except ImportError:
+    QDBusConnection = None  # type: ignore[assignment]
+    QDBusInterface = None  # type: ignore[assignment]
+    QDBusMessage = None  # type: ignore[assignment]
+
+HAS_QT_DBUS = QDBusConnection is not None
 
 DBUS_POS_PATH = "/NanitPip/Position"
 DBUS_POS_INTERFACE = "io.github.nanit_pip.Position"
@@ -33,6 +45,8 @@ class KWinPositionReceiver(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._registered = False
+        if QDBusConnection is None:
+            return
         bus = QDBusConnection.sessionBus()
         if bus.isConnected():
             self._registered = bus.registerObject(
@@ -43,8 +57,10 @@ class KWinPositionReceiver(QObject):
 
     @property
     def service_name(self) -> str:
+        if QDBusConnection is None or not self._registered:
+            return ""
         bus = QDBusConnection.sessionBus()
-        return bus.baseService() if (self._registered and bus.isConnected()) else ""
+        return bus.baseService() if bus.isConnected() else ""
 
     @Slot(str)
     def reportPosition(self, coords: str) -> None:
@@ -81,7 +97,7 @@ def _load_blur_fn():
 
 def set_blur_behind(window: QWindow | None, enabled: bool) -> bool:
     """Enable or disable KDE KWin native blur behind a translucent QWindow."""
-    if window is None:
+    if window is None or shiboken6 is None:
         return False
     fn = _load_blur_fn()
     if fn is None:
@@ -171,6 +187,8 @@ def _build_kwin_js(
 
 
 def is_kwin_available() -> bool:
+    if QDBusConnection is None or QDBusInterface is None:
+        return False
     bus = QDBusConnection.sessionBus()
     if not bus.isConnected():
         return False
@@ -184,6 +202,8 @@ def is_kwin_available() -> bool:
 
 
 def _run_kwin_js(js_code: str, *, defer_unload_ms: int = 0) -> KWinResult:
+    if QDBusConnection is None or QDBusInterface is None or QDBusMessage is None:
+        return KWinResult(False, "QtDBus is unavailable on this platform")
     bus = QDBusConnection.sessionBus()
     if not bus.isConnected():
         return KWinResult(False, "Session D-Bus is not connected")

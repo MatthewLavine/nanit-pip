@@ -29,6 +29,19 @@ A lightweight, floating Picture-in-Picture baby monitor viewer tailored for **KD
 
 ---
 
+## Platform & Desktop Support
+
+The core application (streaming, crib cropping, aspect-locked resizing, hover HUD, audio controls, frozen-feed watchdog, and system tray) uses standard Qt 6 / PySide6 and runs anywhere PySide6 is available. KDE Plasma / KWin-specific integrations in `nanit_pip/kwin.py` are detected at runtime and degrade gracefully elsewhere:
+
+| Environment | Always on Top | Saved Position | All Desktops / Skip Taskbar | Frosted Blur |
+|---|---|---|---|---|
+| **KDE Plasma 6 (Wayland)** | Live toggle (KWin D-Bus) | Yes, jump-free (KWin D-Bus) | Yes (KWin D-Bus) | Yes (`KF6WindowSystem`) |
+| **Linux X11** (XFCE, Cinnamon, i3, etc.) | Yes (Qt fallback) | Yes (Qt `move()` fallback) | Not wired | Compositor-dependent (e.g. Picom) |
+| **Other Wayland DEs** (GNOME, Hyprland, Sway) | Via WM rule / `Alt+Space` | Via WM rule | Via WM rule | Via compositor rule |
+| **Windows / macOS** | Yes (Qt fallback) | Yes (Qt `move()` fallback) | Not wired | No (translucency only) |
+
+---
+
 ## Requirements (Desktop)
 
 * **KDE Plasma 6** (Wayland recommended; basic X11 fallback supported)
