@@ -57,6 +57,7 @@ from .sensors import (
     extract_baby_uid,
 )
 from .settings_dialog import SettingsDialog
+from .sleep import SLEEP_STATE_ASLEEP, SleepPoller, SleepStatus
 from .video_canvas import VideoCanvas
 
 HUD_STYLE = """
@@ -260,6 +261,19 @@ class NanitPipWindow(QWidget):
         self._latest_reading: SensorReading | None = None
         self._sensor_poller = SensorPoller(self)
         self._sensor_poller.reading_updated.connect(self._on_sensor_reading)
+
+        # Live asleep/awake timeline poller (Nanit Cloud API)
+        self._latest_sleep_status: SleepStatus | None = None
+        self._sleep_poller = SleepPoller(self)
+        self._sleep_poller.status_updated.connect(self._on_sleep_status)
+        self._sleep_poller.tokens_updated.connect(self._on_nanit_tokens_updated)
+        self._sleep_poller.baby_uid_resolved.connect(self._on_nanit_baby_uid_resolved)
+        self._sleep_poller.auth_expired.connect(self._on_nanit_auth_expired)
+
+        self._sleep_tick_timer = QTimer(self)
+        self._sleep_tick_timer.setInterval(15_000)
+        self._sleep_tick_timer.timeout.connect(self._refresh_sleep_badge)
+        self._sleep_tick_timer.start()
 
         # System tray icon
         self._tray: QSystemTrayIcon | None = None
@@ -719,6 +733,7 @@ class NanitPipWindow(QWidget):
         self._last_frame_at = 0.0
 
         self._restart_sensor_polling()
+        self._restart_sleep_polling()
 
         if self._config.demo_mode:
             self._reset_player()
@@ -880,6 +895,66 @@ class NanitPipWindow(QWidget):
         self._config.save()
         self._restart_sensor_polling()
 
+    # ------------------------------------------------------------------ Sleep timeline
+    def _restart_sleep_polling(self) -> None:
+        self._sleep_poller.stop()
+        self._latest_sleep_status = None
+        if not self._config.show_sleep_status:
+            self._canvas.set_sleep_badge("")
+            return
+        if self._config.demo_mode:
+            self._latest_sleep_status = SleepStatus(
+                state=SLEEP_STATE_ASLEEP,
+                since_ts=time.time() - 42 * 60,
+            )
+            self._refresh_sleep_badge()
+            return
+        if not self._config.has_nanit_cloud_auth():
+            self._canvas.set_sleep_badge("")
+            return
+        self._canvas.set_sleep_badge("")
+        baby_uid = extract_baby_uid(self._config.stream_url) or self._config.nanit_baby_uid
+        self._sleep_poller.configure(
+            access_token=self._config.nanit_access_token,
+            refresh_token=self._config.nanit_refresh_token,
+            baby_uid=baby_uid,
+        )
+
+    def _on_sleep_status(self, status: SleepStatus | None) -> None:
+        self._latest_sleep_status = status
+        self._refresh_sleep_badge()
+
+    def _refresh_sleep_badge(self) -> None:
+        if not self._config.show_sleep_status or self._latest_sleep_status is None:
+            self._canvas.set_sleep_badge("")
+            return
+        self._canvas.set_sleep_badge(
+            self._latest_sleep_status.format_badge(),
+            self._latest_sleep_status.dot_color(),
+        )
+
+    def _on_nanit_tokens_updated(self, access_token: str, refresh_token: str) -> None:
+        self._config.nanit_access_token = access_token
+        self._config.nanit_refresh_token = refresh_token
+        self._config.save()
+
+    def _on_nanit_baby_uid_resolved(self, baby_uid: str) -> None:
+        if baby_uid and self._config.nanit_baby_uid != baby_uid:
+            self._config.nanit_baby_uid = baby_uid
+            self._config.save()
+
+    def _on_nanit_auth_expired(self, _reason: str) -> None:
+        self._config.nanit_access_token = ""
+        self._config.nanit_refresh_token = ""
+        self._config.save()
+        self._latest_sleep_status = None
+        self._canvas.set_sleep_badge("")
+
+    def _set_show_sleep_status(self, enabled: bool) -> None:
+        self._config.show_sleep_status = bool(enabled)
+        self._config.save()
+        self._restart_sleep_polling()
+
     # ------------------------------------------------------------------ Settings & menus
     def open_settings(self) -> None:
         dlg = SettingsDialog(self._config, self)
@@ -888,6 +963,9 @@ class NanitPipWindow(QWidget):
             old_url = self._config.stream_url
             old_api_url = self._config.api_url
             old_show_sensors = self._config.show_sensors
+            old_show_sleep = self._config.show_sleep_status
+            old_access = self._config.nanit_access_token
+            old_refresh = self._config.nanit_refresh_token
             old_demo = self._config.demo_mode
             dlg.apply_to_config(self._config)
             self._config.save()
@@ -899,12 +977,22 @@ class NanitPipWindow(QWidget):
             if self._config.stream_url != old_url or self._config.demo_mode != old_demo:
                 self._did_initial_aspect_snap = False
                 self.start_feed()
-            elif (
-                self._config.api_url != old_api_url or self._config.show_sensors != old_show_sensors
-            ):
-                self._restart_sensor_polling()
             else:
-                self._refresh_sensor_badge()
+                if (
+                    self._config.api_url != old_api_url
+                    or self._config.show_sensors != old_show_sensors
+                ):
+                    self._restart_sensor_polling()
+                else:
+                    self._refresh_sensor_badge()
+                if (
+                    self._config.show_sleep_status != old_show_sleep
+                    or self._config.nanit_access_token != old_access
+                    or self._config.nanit_refresh_token != old_refresh
+                ):
+                    self._restart_sleep_polling()
+                else:
+                    self._refresh_sleep_badge()
         else:
             # Revert live opacity preview if user cancelled
             self._apply_surface_opacity(self._config.opacity)
@@ -935,6 +1023,11 @@ class NanitPipWindow(QWidget):
         act_sensors.setCheckable(True)
         act_sensors.setChecked(self._config.show_sensors)
         act_sensors.triggered.connect(self._set_show_sensors)
+
+        act_sleep = menu.addAction("Show Sleep Status")
+        act_sleep.setCheckable(True)
+        act_sleep.setChecked(self._config.show_sleep_status)
+        act_sleep.triggered.connect(self._set_show_sleep_status)
 
         menu.addSeparator()
 
@@ -1148,6 +1241,8 @@ class NanitPipWindow(QWidget):
 
     def _finalize_quit(self) -> None:
         self._sensor_poller.stop()
+        self._sleep_poller.stop()
+        self._sleep_tick_timer.stop()
         self._player.stop()
         self._demo_timer.stop()
         if self._tray is not None:

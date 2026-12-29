@@ -1,0 +1,557 @@
+"""Nanit Cloud authentication and sleep/awake timeline polling."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from PySide6.QtCore import QByteArray, QObject, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+
+NANIT_API_BASE = "https://api.nanit.com"
+NANIT_API_VERSION = "1"
+NANIT_USER_AGENT = "Nanit/767 CFNetwork/1498.700.2 Darwin/23.6.0"
+
+SLEEP_STATE_ASLEEP = "asleep"
+SLEEP_STATE_AWAKE = "awake"
+SLEEP_STATE_OUT_OF_BED = "out_of_bed"
+
+SLEEP_LOG_RETENTION_HOURS = 48.0
+INITIAL_EVENTS_LIMIT = 100
+FEED_LOOKBACK_SEC = 3600
+
+_EVENT_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
+_MAX_UID_LENGTH = 64
+_MAX_UNIX_SECONDS = 10_000_000_000.0
+
+_SLEEP_STATE_BY_EVENT: dict[str, str] = {
+    "FELL_ASLEEP": SLEEP_STATE_ASLEEP,
+    "PUT_TO_SLEEP": SLEEP_STATE_ASLEEP,
+    "VISIT_FELL_ASLEEP": SLEEP_STATE_ASLEEP,
+    "WOKE_UP": SLEEP_STATE_AWAKE,
+    "PUT_IN_BED": SLEEP_STATE_AWAKE,
+    "VISIT_WOKE_UP": SLEEP_STATE_AWAKE,
+    "REMOVED": SLEEP_STATE_OUT_OF_BED,
+    "REMOVED_ASLEEP": SLEEP_STATE_OUT_OF_BED,
+}
+
+
+@dataclass(frozen=True)
+class SleepEvent:
+    """One activity timeline event from the Nanit cloud API."""
+
+    uid: str
+    key: str
+    detail_key: str
+    timestamp: float
+
+
+@dataclass(frozen=True)
+class SleepStatus:
+    """Current sleep state and the Unix timestamp when it started."""
+
+    state: str
+    since_ts: float
+    event_uid: str = ""
+
+    def format_badge(self, now_ts: float | None = None) -> str:
+        now = time.time() if now_ts is None else now_ts
+        elapsed = max(0.0, now - self.since_ts)
+        duration = format_sleep_duration(elapsed)
+        if self.state == SLEEP_STATE_ASLEEP:
+            return f"Asleep {duration}"
+        if self.state == SLEEP_STATE_AWAKE:
+            return f"Awake {duration}"
+        if self.state == SLEEP_STATE_OUT_OF_BED:
+            return f"Out of crib {duration}"
+        return ""
+
+    def dot_color(self) -> QColor:
+        if self.state == SLEEP_STATE_ASLEEP:
+            return QColor(129, 140, 248)
+        if self.state == SLEEP_STATE_AWAKE:
+            return QColor(251, 191, 36)
+        return QColor(148, 163, 184)
+
+
+def format_sleep_duration(elapsed_sec: float) -> str:
+    """Format an elapsed duration compactly (e.g. '<1m', '42m', '1h 15m', '2h')."""
+    secs = max(0.0, float(elapsed_sec))
+    if secs < 60.0:
+        return "<1m"
+    total_mins = int(secs // 60.0)
+    if total_mins < 60:
+        return f"{total_mins}m"
+    hours, rem = divmod(total_mins, 60)
+    if rem == 0:
+        return f"{hours}h"
+    return f"{hours}h {rem}m"
+
+
+def sleep_state_of(event: SleepEvent) -> str | None:
+    """Return the sleep state started by this event, or None if it does not change state."""
+    return _SLEEP_STATE_BY_EVENT.get(event.detail_key) or _SLEEP_STATE_BY_EVENT.get(event.key)
+
+
+def _event_key(value: Any) -> str | None:
+    return value if isinstance(value, str) and _EVENT_KEY_RE.fullmatch(value) else None
+
+
+def _unix_seconds(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0 or val >= _MAX_UNIX_SECONDS:
+        return None
+    return val
+
+
+def _order_event(event: SleepEvent) -> tuple[float, str]:
+    return (event.timestamp, event.uid)
+
+
+def parse_activity_events(
+    payload: bytes | str,
+    list_key: str = "events",
+) -> list[SleepEvent] | None:
+    """Parse Nanit /babies/{uid}/events or /feed JSON payload into sorted SleepEvents."""
+    try:
+        text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+        data = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    rows = data.get(list_key)
+    if not isinstance(rows, list):
+        return None
+
+    events: list[SleepEvent] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if (
+            row.get("obsolete") is True
+            or row.get("deleted_at") is not None
+            or row.get("is_hidden") is True
+        ):
+            continue
+        uid = row.get("uid")
+        key = _event_key(row.get("key"))
+        timestamp = _unix_seconds(row.get("time"))
+        if not isinstance(uid, str) or not 0 < len(uid) <= _MAX_UID_LENGTH:
+            continue
+        if key is None or timestamp is None:
+            continue
+        detail_key = _event_key(row.get("internal_key")) or key
+        events.append(SleepEvent(uid=uid, key=key, detail_key=detail_key, timestamp=timestamp))
+
+    events.sort(key=_order_event)
+    return events
+
+
+def parse_babies_payload(payload: bytes | str) -> list[tuple[str, str]] | None:
+    """Parse Nanit GET /babies response into a list of (uid, name) pairs."""
+    try:
+        text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+        data = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    babies = data.get("babies")
+    if not isinstance(babies, list):
+        return None
+
+    result: list[tuple[str, str]] = []
+    for entry in babies:
+        if not isinstance(entry, dict):
+            continue
+        uid = entry.get("uid")
+        if isinstance(uid, str) and uid.strip():
+            name = entry.get("name")
+            result.append((uid.strip(), str(name).strip() if isinstance(name, str) else ""))
+    return result
+
+
+def update_sleep_log(
+    log: Mapping[str, SleepEvent],
+    events: Iterable[SleepEvent],
+    now: float,
+    complete_after: float | None = None,
+    retention_hours: float = SLEEP_LOG_RETENTION_HOURS,
+) -> dict[str, SleepEvent]:
+    """Merge a fetched batch of timeline events into the state-change log.
+
+    Drops previously logged events newer than ``complete_after`` that are missing from
+    the fetch (meaning Nanit withdrew them), and prunes old entries past retention
+    while always retaining the newest known state transition.
+    """
+    batch = tuple(events)
+    kept = dict(log)
+    if complete_after is None and batch:
+        complete_after = min(e.timestamp for e in batch)
+    if complete_after is not None:
+        uids = {e.uid for e in batch}
+        kept = {
+            uid: ev
+            for uid, ev in kept.items()
+            if ev.timestamp <= complete_after or uid in uids
+        }
+    for ev in batch:
+        if sleep_state_of(ev) is not None:
+            kept[ev.uid] = ev
+    newest = max(kept.values(), key=_order_event, default=None)
+    cutoff = now - retention_hours * 3600.0
+    return {uid: ev for uid, ev in kept.items() if ev.timestamp >= cutoff or ev is newest}
+
+
+def sleep_status_from_log(log: Iterable[SleepEvent]) -> SleepStatus | None:
+    """Compute the active SleepStatus from the newest state-changing event."""
+    newest = max(log, key=_order_event, default=None)
+    if newest is None:
+        return None
+    state = sleep_state_of(newest)
+    if state is None:
+        return None
+    return SleepStatus(state=state, since_ts=newest.timestamp, event_uid=newest.uid)
+
+
+def _extract_error_message(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    for field in ("error", "message"):
+        val = data.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    errors = data.get("errors")
+    if isinstance(errors, list) and errors:
+        first = errors[0]
+        if isinstance(first, str) and first.strip():
+            return first.strip()
+        if isinstance(first, dict):
+            for field in ("message", "error"):
+                val = first.get(field)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ""
+
+
+def _parse_json_dict(raw: bytes) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _http_status(reply: QNetworkReply) -> int:
+    raw = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+    return int(raw) if isinstance(raw, int) else 0
+
+
+def _make_nanit_request(
+    url: str,
+    *,
+    access_token: str = "",
+    is_json_body: bool = False,
+) -> QNetworkRequest:
+    req = QNetworkRequest(QUrl(url))
+    req.setTransferTimeout(10000)
+    req.setRawHeader(b"nanit-api-version", NANIT_API_VERSION.encode("ascii"))
+    req.setRawHeader(b"User-Agent", NANIT_USER_AGENT.encode("ascii"))
+    if is_json_body:
+        req.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, "application/json")
+    if access_token:
+        req.setRawHeader(b"Authorization", access_token.encode("utf-8"))
+    return req
+
+
+class NanitAuthClient(QObject):
+    """Async Nanit Cloud login & 2FA verification client using QtNetwork."""
+
+    authenticated = Signal(str, str)  # (access_token, refresh_token)
+    mfa_required = Signal(str, str)  # (mfa_token, hint)
+    auth_failed = Signal(str)
+
+    def __init__(self, parent: QObject | None = None, base_url: str = NANIT_API_BASE) -> None:
+        super().__init__(parent)
+        self._base_url = base_url.rstrip("/")
+        self._nam = QNetworkAccessManager(self)
+        self._active_reply: QNetworkReply | None = None
+
+    def cancel(self) -> None:
+        if self._active_reply is not None:
+            reply = self._active_reply
+            self._active_reply = None
+            reply.abort()
+            reply.deleteLater()
+
+    def login(self, email: str, password: str) -> None:
+        self._post_login({"email": email.strip(), "password": password})
+
+    def verify_mfa(self, email: str, password: str, mfa_token: str, mfa_code: str) -> None:
+        self._post_login(
+            {
+                "email": email.strip(),
+                "password": password,
+                "mfa_token": mfa_token,
+                "mfa_code": mfa_code.strip(),
+            }
+        )
+
+    def _post_login(self, payload: dict[str, Any]) -> None:
+        self.cancel()
+        req = _make_nanit_request(f"{self._base_url}/login", is_json_body=True)
+        body = QByteArray(json.dumps(payload).encode("utf-8"))
+        reply = self._nam.post(req, body)
+        self._active_reply = reply
+        reply.finished.connect(self._on_reply_finished)
+
+    def _on_reply_finished(self) -> None:
+        reply = self._active_reply
+        self._active_reply = None
+        if reply is None:
+            return
+        try:
+            status = _http_status(reply)
+            raw = bytes(reply.readAll().data())
+            data = _parse_json_dict(raw)
+
+            if data is not None and isinstance(data.get("mfa_token"), str) and data["mfa_token"]:
+                hint = ""
+                phone = data.get("phone_suffix")
+                if isinstance(phone, str) and phone.strip():
+                    hint = f"Check your phone ending in {phone.strip()} or email for the code."
+                else:
+                    hint = "Enter the 2FA verification code sent by Nanit."
+                self.mfa_required.emit(data["mfa_token"], hint)
+                return
+
+            if status in (200, 201) and data is not None:
+                access = data.get("access_token")
+                refresh = data.get("refresh_token")
+                if isinstance(access, str) and access and isinstance(refresh, str) and refresh:
+                    self.authenticated.emit(access, refresh)
+                    return
+
+            if status == 401:
+                msg = _extract_error_message(data) or "Invalid email, password, or 2FA code."
+                self.auth_failed.emit(msg)
+                return
+
+            err_msg = _extract_error_message(data)
+            if err_msg:
+                self.auth_failed.emit(err_msg)
+                return
+
+            if status > 0:
+                self.auth_failed.emit(f"Nanit login failed (HTTP {status}).")
+                return
+
+            self.auth_failed.emit(reply.errorString() or "Could not reach api.nanit.com.")
+        finally:
+            reply.deleteLater()
+
+
+class SleepPoller(QObject):
+    """Periodically polls Nanit's cloud activity timeline for asleep/awake status."""
+
+    status_updated = Signal(object)  # SleepStatus | None
+    tokens_updated = Signal(str, str)  # (access_token, refresh_token)
+    baby_uid_resolved = Signal(str)
+    auth_expired = Signal(str)
+
+    def __init__(
+        self,
+        parent: QObject | None = None,
+        interval_ms: int = 120_000,
+        base_url: str = NANIT_API_BASE,
+    ) -> None:
+        super().__init__(parent)
+        self._base_url = base_url.rstrip("/")
+        self._nam = QNetworkAccessManager(self)
+        self._timer = QTimer(self)
+        self._timer.setInterval(interval_ms)
+        self._timer.timeout.connect(self._poll_once)
+
+        self._access_token = ""
+        self._refresh_token = ""
+        self._baby_uid = ""
+        self._sleep_log: dict[str, SleepEvent] = {}
+        self._did_initial_events_fetch = False
+
+        self._active_reply: QNetworkReply | None = None
+        self._active_kind = ""  # "refresh" | "babies" | "events" | "feed"
+        self._active_feed_start: float | None = None
+        self._retried_after_refresh = False
+
+    def configure(
+        self,
+        *,
+        access_token: str,
+        refresh_token: str,
+        baby_uid: str = "",
+    ) -> None:
+        self.stop()
+        clean_uid = baby_uid.strip()
+        if clean_uid != self._baby_uid:
+            self._sleep_log = {}
+            self._did_initial_events_fetch = False
+        self._access_token = access_token.strip()
+        self._refresh_token = refresh_token.strip()
+        self._baby_uid = clean_uid
+        self._retried_after_refresh = False
+
+        if not self._access_token and not self._refresh_token:
+            self._sleep_log = {}
+            self._did_initial_events_fetch = False
+            self.status_updated.emit(None)
+            return
+
+        self._timer.start()
+        self._poll_once()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self._active_kind = ""
+        self._active_feed_start = None
+        if self._active_reply is not None:
+            reply = self._active_reply
+            self._active_reply = None
+            reply.abort()
+            reply.deleteLater()
+
+    def _poll_once(self) -> None:
+        if self._active_reply is not None:
+            return
+        if not self._access_token and not self._refresh_token:
+            return
+        if not self._access_token:
+            self._start_refresh()
+            return
+        if not self._baby_uid:
+            self._start_get("babies", f"{self._base_url}/babies")
+            return
+        if not self._did_initial_events_fetch or not self._sleep_log:
+            url = f"{self._base_url}/babies/{self._baby_uid}/events?limit={INITIAL_EVENTS_LIMIT}"
+            self._start_get("events", url)
+            return
+
+        now = int(time.time())
+        start_ts = now - FEED_LOOKBACK_SEC
+        end_ts = now + 60
+        url = f"{self._base_url}/babies/{self._baby_uid}/feed?start={start_ts}&end={end_ts}"
+        self._start_get("feed", url, feed_start=float(start_ts))
+
+    def _start_get(self, kind: str, url: str, *, feed_start: float | None = None) -> None:
+        req = _make_nanit_request(url, access_token=self._access_token)
+        reply = self._nam.get(req)
+        self._active_reply = reply
+        self._active_kind = kind
+        self._active_feed_start = feed_start
+        reply.finished.connect(self._on_reply_finished)
+
+    def _start_refresh(self) -> None:
+        if not self._refresh_token:
+            self._handle_auth_expired("Nanit session expired — sign in again in Settings.")
+            return
+        req = _make_nanit_request(
+            f"{self._base_url}/tokens/refresh",
+            access_token=self._access_token,
+            is_json_body=True,
+        )
+        body = QByteArray(json.dumps({"refresh_token": self._refresh_token}).encode("utf-8"))
+        reply = self._nam.post(req, body)
+        self._active_reply = reply
+        self._active_kind = "refresh"
+        self._active_feed_start = None
+        reply.finished.connect(self._on_reply_finished)
+
+    def _handle_auth_expired(self, message: str) -> None:
+        self.stop()
+        self._access_token = ""
+        self._refresh_token = ""
+        self.status_updated.emit(None)
+        self.auth_expired.emit(message)
+
+    def _on_reply_finished(self) -> None:
+        reply = self._active_reply
+        kind = self._active_kind
+        feed_start = self._active_feed_start
+        self._active_reply = None
+        self._active_kind = ""
+        self._active_feed_start = None
+        if reply is None:
+            return
+        try:
+            status = _http_status(reply)
+            raw = bytes(reply.readAll().data())
+
+            if kind == "refresh":
+                self._handle_refresh_response(status, raw)
+                return
+
+            if status == 401:
+                if not self._retried_after_refresh and self._refresh_token:
+                    self._retried_after_refresh = True
+                    self._start_refresh()
+                else:
+                    self._handle_auth_expired("Nanit session expired — sign in again in Settings.")
+                return
+
+            if status != 200 or reply.error() != QNetworkReply.NetworkError.NoError:
+                return
+
+            self._retried_after_refresh = False
+
+            if kind == "babies":
+                babies = parse_babies_payload(raw)
+                if babies:
+                    self._baby_uid = babies[0][0]
+                    self.baby_uid_resolved.emit(self._baby_uid)
+                    self._poll_once()
+                return
+
+            list_key = "feed" if kind == "feed" else "events"
+            events = parse_activity_events(raw, list_key=list_key)
+            if events is None:
+                return
+            self._sleep_log = update_sleep_log(
+                self._sleep_log,
+                events,
+                now=time.time(),
+                complete_after=feed_start if kind == "feed" else None,
+            )
+            if kind == "events":
+                self._did_initial_events_fetch = True
+            self.status_updated.emit(sleep_status_from_log(self._sleep_log.values()))
+        finally:
+            reply.deleteLater()
+
+    def _handle_refresh_response(self, status: int, raw: bytes) -> None:
+        if status in (401, 404):
+            self._handle_auth_expired("Nanit session expired — sign in again in Settings.")
+            return
+        if status not in (200, 201):
+            return
+        data = _parse_json_dict(raw)
+        if data is None:
+            return
+        access = data.get("access_token")
+        refresh = data.get("refresh_token")
+        if isinstance(access, str) and access and isinstance(refresh, str) and refresh:
+            self._access_token = access
+            self._refresh_token = refresh
+            self.tokens_updated.emit(access, refresh)
+            self._poll_once()

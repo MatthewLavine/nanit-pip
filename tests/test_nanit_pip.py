@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import io
+import json
 import os
+import stat
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -37,7 +43,20 @@ from nanit_pip.sensors import (
     parse_history_payload,
     parse_status_payload,
 )
-from nanit_pip.settings_dialog import SettingsDialog
+from nanit_pip.settings_dialog import NanitLoginDialog, SettingsDialog
+from nanit_pip.sleep import (
+    SLEEP_STATE_ASLEEP,
+    SLEEP_STATE_AWAKE,
+    SLEEP_STATE_OUT_OF_BED,
+    NanitAuthClient,
+    SleepPoller,
+    SleepStatus,
+    format_sleep_duration,
+    parse_activity_events,
+    parse_babies_payload,
+    sleep_status_from_log,
+    update_sleep_log,
+)
 
 
 class NanitPipTests(unittest.TestCase):
@@ -68,6 +87,11 @@ class NanitPipTests(unittest.TestCase):
                 api_url="http://192.168.1.100:8085",
                 show_sensors=True,
                 temperature_unit="C",
+                show_sleep_status=False,
+                nanit_cloud_email="parent@example.com",
+                nanit_access_token="tok_access",
+                nanit_refresh_token="tok_refresh",
+                nanit_baby_uid="baby123",
                 crop=CropRect(x=0.25, y=0.15, w=0.5, h=0.6),
                 always_on_top=True,
                 on_all_desktops=False,
@@ -82,11 +106,19 @@ class NanitPipTests(unittest.TestCase):
                 window_height=320,
             )
             cfg.save(cfg_path)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
             loaded = AppConfig.load(cfg_path)
             self.assertEqual(loaded.stream_url, cfg.stream_url)
             self.assertEqual(loaded.api_url, "http://192.168.1.100:8085")
             self.assertTrue(loaded.show_sensors)
             self.assertEqual(loaded.temperature_unit, "C")
+            self.assertFalse(loaded.show_sleep_status)
+            self.assertEqual(loaded.nanit_cloud_email, "parent@example.com")
+            self.assertEqual(loaded.nanit_access_token, "tok_access")
+            self.assertEqual(loaded.nanit_refresh_token, "tok_refresh")
+            self.assertEqual(loaded.nanit_baby_uid, "baby123")
+            self.assertTrue(loaded.has_nanit_cloud_auth())
             self.assertEqual(loaded.crop, CropRect(0.25, 0.15, 0.5, 0.6))
             self.assertEqual((loaded.window_x, loaded.window_y), (1420, 84))
             self.assertAlmostEqual(loaded.opacity, 0.75, places=4)
@@ -282,11 +314,18 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual(win.height(), 450)
         self.assertLessEqual(abs(win.width() - round(450 * crop_aspect)), 1)
 
-        # Demo mode populates sensor badge and respects unit changes
+        # Demo mode populates sensor and sleep badges and respects updates
         self.assertIn("°F", win._canvas._sensor_text)
         self.assertIn("%", win._canvas._sensor_text)
+        self.assertEqual(win._canvas._sleep_text, "Asleep 42m")
         win._on_sensor_reading(SensorReading(temperature_c=20.0, humidity=52.0))
         self.assertEqual(win._canvas._sensor_text, "68.0°F · 52%")
+        win._on_sleep_status(SleepStatus(state=SLEEP_STATE_AWAKE, since_ts=time.time() - 19 * 60))
+        self.assertEqual(win._canvas._sleep_text, "Awake 19m")
+        # Narrow window wraps sleep pill cleanly without errors
+        win.resize(210, 210)
+        self._app.processEvents()
+        self.assertFalse(win._canvas.grab().isNull())
 
         # Settings dialog live preview signal & apply
         dlg = SettingsDialog(cfg, win)
@@ -294,11 +333,13 @@ class NanitPipTests(unittest.TestCase):
         dlg.opacity_changed.connect(seen.append)
         dlg.opacity_slider.setValue(85)
         dlg.unit_combo.setCurrentIndex(1)
+        dlg.show_sleep_cb.setChecked(False)
         self.assertTrue(seen)
         self.assertAlmostEqual(seen[-1], 0.85, places=4)
         dlg.apply_to_config(cfg)
         self.assertAlmostEqual(cfg.opacity, 0.85, places=4)
         self.assertEqual(cfg.temperature_unit, "C")
+        self.assertFalse(cfg.show_sleep_status)
 
     def test_connecting_and_reconnecting_badges(self) -> None:
         cfg = AppConfig(
@@ -410,6 +451,260 @@ class NanitPipTests(unittest.TestCase):
                 set_calls,
                 [b"alsa_speakers", b"bluez_headphones", b"bluez_headphones"],
             )
+
+    def test_sleep_duration_parsing_and_log_updates(self) -> None:
+        self.assertEqual(format_sleep_duration(-5), "<1m")
+        self.assertEqual(format_sleep_duration(45), "<1m")
+        self.assertEqual(format_sleep_duration(60), "1m")
+        self.assertEqual(format_sleep_duration(42 * 60), "42m")
+        self.assertEqual(format_sleep_duration(60 * 60), "1h")
+        self.assertEqual(format_sleep_duration(75 * 60), "1h 15m")
+
+        self.assertEqual(
+            SleepStatus(SLEEP_STATE_ASLEEP, 1000.0).format_badge(now_ts=1000.0 + 42 * 60),
+            "Asleep 42m",
+        )
+        self.assertEqual(
+            SleepStatus(SLEEP_STATE_AWAKE, 1000.0).format_badge(now_ts=1000.0 + 95 * 60),
+            "Awake 1h 35m",
+        )
+        self.assertEqual(
+            SleepStatus(SLEEP_STATE_OUT_OF_BED, 1000.0).format_badge(now_ts=1000.0 + 12 * 60),
+            "Out of crib 12m",
+        )
+
+        payload = json.dumps(
+            {
+                "events": [
+                    {"uid": "e1", "key": "PUT_IN_BED", "time": 1_700_000_000},
+                    {"uid": "e2", "key": "MOTION", "time": 1_700_000_300},
+                    {
+                        "uid": "e3",
+                        "key": "VISIT",
+                        "internal_key": "VISIT_FELL_ASLEEP",
+                        "time": 1_700_000_600,
+                    },
+                    {
+                        "uid": "e4",
+                        "key": "WOKE_UP",
+                        "time": 1_700_000_900,
+                        "obsolete": True,
+                    },
+                    {
+                        "uid": "e5",
+                        "key": "REMOVED",
+                        "time": 1_700_001_000,
+                        "deleted_at": "2025-01-01T00:00:00Z",
+                    },
+                    {
+                        "uid": "e6",
+                        "key": "WOKE_UP",
+                        "time": 1_700_001_100,
+                        "is_hidden": True,
+                    },
+                ]
+            }
+        )
+        events = parse_activity_events(payload)
+        assert events is not None
+        self.assertEqual([e.uid for e in events], ["e1", "e2", "e3"])
+        log = update_sleep_log({}, events, now=1_700_001_200.0)
+        self.assertEqual(set(log.keys()), {"e1", "e3"})
+        status = sleep_status_from_log(log.values())
+        assert status is not None
+        self.assertEqual(status.state, SLEEP_STATE_ASLEEP)
+        self.assertEqual(status.since_ts, 1_700_000_600.0)
+
+        # Withdrawn event missing from a newer range fetch is dropped
+        feed_payload = json.dumps(
+            {
+                "feed": [
+                    {"uid": "e2", "key": "MOTION", "time": 1_700_000_300},
+                ]
+            }
+        )
+        feed_events = parse_activity_events(feed_payload, list_key="feed")
+        assert feed_events is not None
+        log2 = update_sleep_log(
+            log,
+            feed_events,
+            now=1_700_001_500.0,
+            complete_after=1_700_000_200.0,
+        )
+        self.assertEqual(set(log2.keys()), {"e1"})
+        status2 = sleep_status_from_log(log2.values())
+        assert status2 is not None
+        self.assertEqual(status2.state, SLEEP_STATE_AWAKE)
+        self.assertEqual(status2.since_ts, 1_700_000_000.0)
+
+        # Newest event survives past 48h retention cutoff
+        log3 = update_sleep_log(log2, [], now=1_700_000_000.0 + 96 * 3600.0)
+        self.assertEqual(set(log3.keys()), {"e1"})
+
+        babies = parse_babies_payload('{"babies": [{"uid": "b1", "name": "Leo"}]}')
+        self.assertEqual(babies, [("b1", "Leo")])
+        self.assertIsNone(parse_activity_events("not-json"))
+        self.assertIsNone(parse_babies_payload("{}"))
+
+    def _wait_until(self, predicate: Any, timeout_sec: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            self._app.processEvents()
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail("Timed out waiting for async QtNetwork event")
+
+    def test_nanit_auth_client_and_sleep_poller_end_to_end(self) -> None:
+        now_ts = int(time.time())
+        state: dict[str, Any] = {
+            "events_401_once": False,
+            "refresh_expired": False,
+            "feed_events": [
+                {"uid": "ev_wake", "key": "WOKE_UP", "time": now_ts - 600},
+            ],
+        }
+
+        class _FakeNanitHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/login":
+                    if body.get("password") == "wrong":
+                        self._send_json(401, {"error": "Invalid credentials"})
+                        return
+                    if not body.get("mfa_code"):
+                        self._send_json(482, {"mfa_token": "mfa_tok_123", "phone_suffix": "4242"})
+                        return
+                    if body.get("mfa_code") == "0123" and body.get("mfa_token") == "mfa_tok_123":
+                        self._send_json(
+                            201,
+                            {"access_token": "access_v1", "refresh_token": "refresh_v1"},
+                        )
+                        return
+                    self._send_json(401, {"error": "Invalid MFA code"})
+                    return
+                if self.path == "/tokens/refresh":
+                    if state["refresh_expired"]:
+                        self._send_json(404, {"error": "Refresh token expired"})
+                        return
+                    self._send_json(
+                        200,
+                        {"access_token": "access_v2", "refresh_token": "refresh_v2"},
+                    )
+                    return
+                self._send_json(404, {"error": "Not found"})
+
+            def do_GET(self) -> None:
+                auth = self.headers.get("Authorization", "")
+                if self.path == "/babies":
+                    if auth != "access_v1":
+                        self._send_json(401, {"error": "Unauthorized"})
+                        return
+                    self._send_json(200, {"babies": [{"uid": "baby_xyz", "name": "Sam"}]})
+                    return
+                if self.path.startswith("/babies/baby_xyz/events"):
+                    self._send_json(
+                        200,
+                        {
+                            "events": [
+                                {"uid": "ev_sleep", "key": "FELL_ASLEEP", "time": now_ts - 2400}
+                            ]
+                        },
+                    )
+                    return
+                if self.path.startswith("/babies/baby_xyz/feed"):
+                    if state["events_401_once"] and auth == "access_v1":
+                        self._send_json(401, {"error": "Token expired"})
+                        return
+                    self._send_json(200, {"feed": state["feed_events"]})
+                    return
+                self._send_json(404, {"error": "Not found"})
+
+        server = HTTPServer(("127.0.0.1", 0), _FakeNanitHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        base_url = f"http://127.0.0.1:{port}"
+
+        # 1. NanitAuthClient: bad password -> MFA required -> MFA verified
+        auth_client = NanitAuthClient(base_url=base_url)
+        failures: list[str] = []
+        mfa_prompts: list[tuple[str, str]] = []
+        authed: list[tuple[str, str]] = []
+        auth_client.auth_failed.connect(failures.append)
+        auth_client.mfa_required.connect(lambda tok, hint: mfa_prompts.append((tok, hint)))
+        auth_client.authenticated.connect(lambda a, r: authed.append((a, r)))
+
+        auth_client.login("parent@example.com", "wrong")
+        self._wait_until(lambda: len(failures) == 1)
+        self.assertIn("Invalid", failures[0])
+
+        auth_client.login("parent@example.com", "secret")
+        self._wait_until(lambda: len(mfa_prompts) == 1)
+        self.assertEqual(mfa_prompts[0][0], "mfa_tok_123")
+        self.assertIn("4242", mfa_prompts[0][1])
+
+        auth_client.verify_mfa("parent@example.com", "secret", "mfa_tok_123", "0123")
+        self._wait_until(lambda: len(authed) == 1)
+        self.assertEqual(authed[0], ("access_v1", "refresh_v1"))
+
+        # 2. SleepPoller: resolves baby_uid -> fetches /events -> 401 triggers refresh -> /feed
+        poller = SleepPoller(interval_ms=60_000, base_url=base_url)
+        self.addCleanup(poller.stop)
+        statuses: list[SleepStatus | None] = []
+        rotated: list[tuple[str, str]] = []
+        resolved_uids: list[str] = []
+        expired: list[str] = []
+        poller.status_updated.connect(statuses.append)
+        poller.tokens_updated.connect(lambda a, r: rotated.append((a, r)))
+        poller.baby_uid_resolved.connect(resolved_uids.append)
+        poller.auth_expired.connect(expired.append)
+
+        poller.configure(access_token="access_v1", refresh_token="refresh_v1")
+        self._wait_until(lambda: len(statuses) == 1)
+        self.assertEqual(resolved_uids, ["baby_xyz"])
+        assert statuses[0] is not None
+        self.assertEqual(statuses[0].state, SLEEP_STATE_ASLEEP)
+
+        # Next poll hits /feed, gets 401 with access_v1, refreshes to access_v2, retries /feed
+        state["events_401_once"] = True
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 2)
+        self.assertEqual(rotated, [("access_v2", "refresh_v2")])
+        assert statuses[1] is not None
+        self.assertEqual(statuses[1].state, SLEEP_STATE_AWAKE)
+
+        # Expired refresh token emits auth_expired cleanly
+        state["refresh_expired"] = True
+        poller._access_token = ""
+        poller._poll_once()
+        self._wait_until(lambda: len(expired) == 1)
+        self.assertIsNone(statuses[-1])
+
+        # 3. NanitLoginDialog UI state checks
+        login_dlg = NanitLoginDialog(initial_email="parent@example.com")
+        self.addCleanup(login_dlg.close)
+        self.assertEqual(login_dlg.email_edit.text(), "parent@example.com")
+        login_dlg._on_mfa_required("mfa_tok_123", "Check email")
+        self.assertEqual(login_dlg.submit_btn.text(), "Verify Code")
+        self.assertFalse(login_dlg.email_edit.isEnabled())
+        login_dlg._on_authenticated("acc", "ref")
+        self.assertEqual((login_dlg.access_token, login_dlg.refresh_token), ("acc", "ref"))
 
 
 if __name__ == "__main__":

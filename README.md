@@ -22,6 +22,7 @@ Floating Picture-in-Picture viewer for Nanit baby monitor streams, built with Py
 - **Remembers layout** — Restores size, crop, and window position cleanly without jumping.
 - **Fast start & watchdog** — Low-probe RTMP startup, frozen-feed warning, and automatic reconnect.
 - **Live room sensors** — Polls `nanit-web` for temperature (°F/°C) and humidity as a corner badge.
+- **Asleep / awake timer** — Sign in to Nanit Cloud in Settings to display live `Asleep 42m` / `Awake 23m` duration overlays from Nanit's activity timeline.
 - **System tray** — Toggle visibility instantly while keeping the stream warm.
 
 ## Setup

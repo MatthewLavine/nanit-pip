@@ -48,6 +48,8 @@ class VideoCanvas(QWidget):
         self._badge_label = ""
         self._badge_dot_color = QColor(34, 197, 94)
         self._sensor_text = ""
+        self._sleep_text = ""
+        self._sleep_dot_color = QColor(129, 140, 248)
 
         # Interactive crop drag state
         self._drag_mode: str | None = (
@@ -105,6 +107,13 @@ class VideoCanvas(QWidget):
     def set_sensor_text(self, text: str) -> None:
         if self._sensor_text != text:
             self._sensor_text = text
+            self.update()
+
+    def set_sleep_badge(self, text: str, dot_color: QColor | None = None) -> None:
+        color = dot_color or QColor(129, 140, 248)
+        if self._sleep_text != text or self._sleep_dot_color != color:
+            self._sleep_text = text
+            self._sleep_dot_color = color
             self.update()
 
     def set_status(
@@ -256,8 +265,10 @@ class VideoCanvas(QWidget):
 
         p.setOpacity(1.0)
         if not self._crop_mode:
-            left_edge = self._paint_status_badge(p, w_rect)
-            self._paint_sensor_badge(p, w_rect, left_edge)
+            status_rect = self._paint_status_badge(p, w_rect)
+            left_edge = status_rect.right() if not status_rect.isNull() else 0.0
+            sensor_rect = self._paint_sensor_badge(p, w_rect, left_edge)
+            self._paint_sleep_badge(p, w_rect, status_rect, sensor_rect)
 
         # Subtle crisp outer border so floating window is always legible over dark apps
         p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
@@ -357,7 +368,7 @@ class VideoCanvas(QWidget):
             self._status_text or "Configure stream URL in Settings",
         )
 
-    def _paint_status_badge(self, p: QPainter, w_rect: QRectF) -> float:
+    def _paint_status_badge(self, p: QPainter, w_rect: QRectF) -> QRectF:
         if self._status_is_warning and self._status_text:
             font = QFont()
             font.setPointSize(9)
@@ -372,7 +383,7 @@ class VideoCanvas(QWidget):
             p.drawRoundedRect(pill, 6, 6)
             p.setPen(QColor(255, 255, 255))
             p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._status_text)
-            return pill.right()
+            return pill
         if self._badge_label:
             label = self._badge_label
             font = QFont()
@@ -400,12 +411,12 @@ class VideoCanvas(QWidget):
             text_rect = QRectF(dot_cx + dot_r + gap, pill.top(), text_w + 2, pill.height())
             p.setPen(QColor(226, 232, 240))
             p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
-            return pill.right()
-        return 0.0
+            return pill
+        return QRectF()
 
-    def _paint_sensor_badge(self, p: QPainter, w_rect: QRectF, left_edge: float) -> None:
+    def _paint_sensor_badge(self, p: QPainter, w_rect: QRectF, left_edge: float) -> QRectF:
         if not self._sensor_text:
-            return
+            return QRectF()
         font = QFont()
         font.setPointSize(9)
         font.setBold(True)
@@ -415,13 +426,74 @@ class VideoCanvas(QWidget):
         th = fm.height() + 8
         pill_left = w_rect.right() - tw - 10
         if pill_left < max(10.0, left_edge + 8.0):
-            return
+            return QRectF()
         pill = QRectF(pill_left, 8, tw, th)
         p.setPen(QPen(QColor(148, 163, 184, 75), 1.0))
         p.setBrush(QColor(15, 23, 42, 190))
         p.drawRoundedRect(pill, 6, 6)
         p.setPen(QColor(226, 232, 240))
         p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._sensor_text)
+        return pill
+
+    def _paint_sleep_badge(
+        self,
+        p: QPainter,
+        w_rect: QRectF,
+        status_rect: QRectF,
+        sensor_rect: QRectF,
+    ) -> None:
+        if not self._sleep_text:
+            return
+        font = QFont()
+        font.setPointSize(9)
+        font.setBold(True)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        text_w = fm.horizontalAdvance(self._sleep_text)
+        dot_r = 3.5
+        pad_x = 8.0
+        gap = 6.0
+        pill_w = pad_x + dot_r * 2 + gap + text_w + pad_x
+        th = fm.height() + 8
+
+        if not sensor_rect.isNull():
+            right_limit = sensor_rect.left() - 8.0
+        else:
+            right_limit = w_rect.right() - 10.0
+        if status_rect.isNull():
+            pill_x = 10.0
+            pill_y = 8.0
+            if not sensor_rect.isNull() and pill_x + pill_w > right_limit:
+                pill_y = sensor_rect.bottom() + 6.0
+        elif not self._status_is_warning and status_rect.right() + 6.0 + pill_w <= right_limit:
+            pill_x = status_rect.right() + 6.0
+            pill_y = status_rect.top()
+        else:
+            pill_x = 10.0
+            pill_y = status_rect.bottom() + 6.0
+
+        max_w = w_rect.right() - pill_x - 10.0
+        if max_w < dot_r * 2 + pad_x * 2 or pill_y + th > w_rect.bottom() - 8.0:
+            return
+        pill_w = min(pill_w, max_w)
+        pill = QRectF(pill_x, pill_y, pill_w, th)
+
+        p.setPen(QPen(QColor(148, 163, 184, 75), 1.0))
+        p.setBrush(QColor(15, 23, 42, 190))
+        p.drawRoundedRect(pill, 6, 6)
+
+        dot_cx = pill.left() + pad_x + dot_r
+        dot_cy = pill.center().y()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._sleep_dot_color)
+        p.drawEllipse(QPointF(dot_cx, dot_cy), dot_r, dot_r)
+
+        text_left = dot_cx + dot_r + gap
+        text_avail = max(0.0, pill.right() - pad_x - text_left)
+        elided = fm.elidedText(self._sleep_text, Qt.TextElideMode.ElideRight, int(text_avail) + 2)
+        text_rect = QRectF(text_left, pill.top(), text_avail + 2, pill.height())
+        p.setPen(QColor(226, 232, 240))
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
 
     # ------------------------------------------------------------------ mouse events
     def mousePressEvent(self, event: QMouseEvent) -> None:

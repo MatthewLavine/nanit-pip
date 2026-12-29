@@ -41,6 +41,11 @@ class AppConfig:
     api_url: str = ""
     show_sensors: bool = True
     temperature_unit: str = "F"
+    show_sleep_status: bool = True
+    nanit_cloud_email: str = ""
+    nanit_access_token: str = ""
+    nanit_refresh_token: str = ""
+    nanit_baby_uid: str = ""
     crop: CropRect = field(default_factory=CropRect)
     always_on_top: bool = True
     on_all_desktops: bool = True
@@ -90,6 +95,11 @@ class AppConfig:
             api_url=str(raw.get("api_url", "")),
             show_sensors=bool(raw.get("show_sensors", True)),
             temperature_unit=temperature_unit,
+            show_sleep_status=bool(raw.get("show_sleep_status", True)),
+            nanit_cloud_email=str(raw.get("nanit_cloud_email", "")),
+            nanit_access_token=str(raw.get("nanit_access_token", "")),
+            nanit_refresh_token=str(raw.get("nanit_refresh_token", "")),
+            nanit_baby_uid=str(raw.get("nanit_baby_uid", "")),
             crop=crop,
             always_on_top=bool(raw.get("always_on_top", True)),
             on_all_desktops=bool(raw.get("on_all_desktops", True)),
@@ -106,6 +116,9 @@ class AppConfig:
             stale_timeout_sec=max(4, min(60, int(raw.get("stale_timeout_sec", 10)))),
         )
 
+    def has_nanit_cloud_auth(self) -> bool:
+        return bool(self.nanit_access_token or self.nanit_refresh_token)
+
     def save(self, path: Path | None = None) -> None:
         cfg_path = path or default_config_path()
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -113,4 +126,9 @@ class AppConfig:
         data = asdict(self)
         tmp_path = cfg_path.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
         tmp_path.replace(cfg_path)
