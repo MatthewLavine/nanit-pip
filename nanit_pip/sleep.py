@@ -602,6 +602,7 @@ class SleepPoller(QObject):
         self._active_kind = ""  # "refresh" | "babies" | "events" | "feed"
         self._active_feed_start: float | None = None
         self._retried_after_refresh = False
+        self._consecutive_refresh_failures = 0
 
     def configure(
         self,
@@ -623,6 +624,7 @@ class SleepPoller(QObject):
         self._did_babies_lookup = False
         self._name_only_lookup = False
         self._retried_after_refresh = False
+        self._consecutive_refresh_failures = 0
 
         if not self._access_token and not self._refresh_token:
             self._sleep_log = {}
@@ -658,6 +660,7 @@ class SleepPoller(QObject):
         self._did_babies_lookup = False
         self._name_only_lookup = True
         self._retried_after_refresh = False
+        self._consecutive_refresh_failures = 0
         if not self._access_token and not self._refresh_token:
             return
         self._poll_once()
@@ -666,6 +669,7 @@ class SleepPoller(QObject):
         self._timer.stop()
         self._active_kind = ""
         self._active_feed_start = None
+        self._consecutive_refresh_failures = 0
         if self._active_reply is not None:
             reply = self._active_reply
             self._active_reply = None
@@ -776,6 +780,7 @@ class SleepPoller(QObject):
                 return
 
             self._retried_after_refresh = False
+            self._consecutive_refresh_failures = 0
 
             if kind == "babies":
                 self._did_babies_lookup = True
@@ -816,6 +821,12 @@ class SleepPoller(QObject):
         finally:
             reply.deleteLater()
 
+    def _record_transient_refresh_failure(self) -> None:
+        self._retried_after_refresh = False
+        self._consecutive_refresh_failures += 1
+        if self._consecutive_refresh_failures >= 3:
+            self.status_updated.emit(None)
+
     def _handle_refresh_response(
         self,
         status: int,
@@ -823,23 +834,24 @@ class SleepPoller(QObject):
         *,
         network_error: bool = False,
     ) -> None:
-        if status in (401, 404):
+        if 400 <= status < 500 and status not in (408, 429):
             self._handle_auth_expired("Nanit session expired — sign in again in Settings.")
             return
         if status not in (200, 201) or network_error:
-            self._retried_after_refresh = False
+            self._record_transient_refresh_failure()
             return
         data = _parse_json_dict(raw)
         if data is None:
-            self._retried_after_refresh = False
+            self._record_transient_refresh_failure()
             return
         access = data.get("access_token")
         refresh = data.get("refresh_token")
         if isinstance(access, str) and access and isinstance(refresh, str) and refresh:
             self._access_token = access
             self._refresh_token = refresh
+            self._consecutive_refresh_failures = 0
             self._retried_after_refresh = True
             self.tokens_updated.emit(access, refresh)
             self._poll_once(after_refresh=True)
         else:
-            self._retried_after_refresh = False
+            self._record_transient_refresh_failure()
