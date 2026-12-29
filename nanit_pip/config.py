@@ -68,6 +68,8 @@ class AppConfig:
     temperature_unit: str = "F"
     show_sleep_status: bool = True
     show_activity_indicators: bool = True
+    show_baby_name: bool = True
+    baby_name: str = ""
     nanit_cloud_email: str = ""
     nanit_access_token: str = ""
     nanit_refresh_token: str = ""
@@ -146,6 +148,8 @@ class AppConfig:
             temperature_unit=temperature_unit,
             show_sleep_status=bool(raw.get("show_sleep_status", True)),
             show_activity_indicators=bool(raw.get("show_activity_indicators", True)),
+            show_baby_name=bool(raw.get("show_baby_name", True)),
+            baby_name=str(raw.get("baby_name", "")).strip(),
             nanit_cloud_email=email,
             nanit_access_token=access,
             nanit_refresh_token=refresh,

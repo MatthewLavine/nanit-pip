@@ -96,6 +96,8 @@ class NanitPipTests(unittest.TestCase):
                 temperature_unit="C",
                 show_sleep_status=False,
                 show_activity_indicators=False,
+                show_baby_name=False,
+                baby_name="Leo",
                 nanit_cloud_email="parent@example.com",
                 nanit_access_token="tok_access",
                 nanit_refresh_token="tok_refresh",
@@ -136,6 +138,8 @@ class NanitPipTests(unittest.TestCase):
             self.assertEqual(loaded.temperature_unit, "C")
             self.assertFalse(loaded.show_sleep_status)
             self.assertFalse(loaded.show_activity_indicators)
+            self.assertFalse(loaded.show_baby_name)
+            self.assertEqual(loaded.baby_name, "Leo")
             self.assertEqual(loaded.nanit_cloud_email, "parent@example.com")
             self.assertEqual(loaded.nanit_access_token, "tok_access")
             self.assertEqual(loaded.nanit_refresh_token, "tok_refresh")
@@ -285,13 +289,15 @@ class NanitPipTests(unittest.TestCase):
 
         payload = (
             '{"timestamp": 1735329000, "babies": ['
-            '{"uid": "other1", "temperature": 18.0, "humidity": 40.0},'
-            '{"uid": "abc12345", "temperature": 21.0, "humidity": 49.6, "is_night": true}'
+            '{"uid": "other1", "name": "Other", "temperature": 18.0, "humidity": 40.0},'
+            '{"uid": "abc12345", "name": "Leo", "temperature": 21.0, "humidity": 49.6, '
+            '"is_night": true}'
             "]}"
         )
         reading = parse_status_payload(payload, preferred_uid="abc12345")
         assert reading is not None
         self.assertEqual(reading.baby_uid, "abc12345")
+        self.assertEqual(reading.baby_name, "Leo")
         self.assertAlmostEqual(reading.temperature_c or 0.0, 21.0, places=2)
         self.assertAlmostEqual(reading.humidity or 0.0, 49.6, places=2)
         self.assertEqual(reading.format_badge("F"), "69.8°F · 50%")
@@ -369,21 +375,26 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual(win.height(), 450)
         self.assertLessEqual(abs(win.width() - round(450 * crop_aspect)), 1)
 
-        # Demo mode populates sensor, sleep, and activity badges and respects updates
+        # Demo mode populates sensor, baby name, sleep, and activity badges
         self.assertIn("°F", win._canvas._sensor_text)
         self.assertIn("%", win._canvas._sensor_text)
+        self.assertEqual(win._canvas._baby_name, "Baby")
         self.assertEqual(win._canvas._sleep_text, "Asleep 42m")
         self.assertEqual(win._canvas._motion_age_text, "now")
         self.assertEqual(win._canvas._sound_age_text, "2m")
-        win._on_sensor_reading(SensorReading(temperature_c=20.0, humidity=52.0))
+        win._on_sensor_reading(SensorReading(temperature_c=20.0, humidity=52.0, baby_name="Leo"))
         self.assertEqual(win._canvas._sensor_text, "68.0°F · 52%")
+        self.assertEqual(win._detected_baby_name, "Leo")
         win._on_sleep_status(SleepStatus(state=SLEEP_STATE_AWAKE, since_ts=time.time() - 19 * 60))
         self.assertEqual(win._canvas._sleep_text, "Awake 19m")
-        # Fresh motion/sound events trigger subtle border pulse; narrow window renders all pills
+        # Fresh motion/sound events trigger subtle border pulse; wide & narrow render all pills
         win._on_activity_events(time.time() - 5.0, None)
         self.assertIsNotNone(win._canvas._pulse_color)
         win._on_activity_events(None, time.time() - 3.0)
         self.assertIsNotNone(win._canvas._pulse_color)
+        win.resize(560, 320)
+        self._app.processEvents()
+        self.assertFalse(win._canvas.grab().isNull())
         win.resize(210, 210)
         self._app.processEvents()
         self.assertFalse(win._canvas.grab().isNull())
@@ -401,6 +412,8 @@ class NanitPipTests(unittest.TestCase):
         dlg.unit_combo.setCurrentIndex(1)
         dlg.show_sleep_cb.setChecked(False)
         dlg.show_activity_cb.setChecked(False)
+        dlg.show_baby_name_cb.setChecked(False)
+        dlg.baby_name_edit.setText("Milo")
         self.assertTrue(seen)
         self.assertAlmostEqual(seen[-1], 0.85, places=4)
         dlg.apply_to_config(cfg)
@@ -408,6 +421,8 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual(cfg.temperature_unit, "C")
         self.assertFalse(cfg.show_sleep_status)
         self.assertFalse(cfg.show_activity_indicators)
+        self.assertFalse(cfg.show_baby_name)
+        self.assertEqual(cfg.baby_name, "Milo")
 
     def test_connecting_and_reconnecting_badges(self) -> None:
         cfg = AppConfig(
@@ -856,16 +871,19 @@ class NanitPipTests(unittest.TestCase):
         activities: list[tuple[float | None, float | None]] = []
         rotated: list[tuple[str, str]] = []
         resolved_uids: list[str] = []
+        resolved_names: list[str] = []
         expired: list[str] = []
         poller.status_updated.connect(statuses.append)
         poller.activity_updated.connect(lambda m, s: activities.append((m, s)))
         poller.tokens_updated.connect(lambda a, r: rotated.append((a, r)))
         poller.baby_uid_resolved.connect(resolved_uids.append)
+        poller.baby_name_resolved.connect(resolved_names.append)
         poller.auth_expired.connect(expired.append)
 
         poller.configure(access_token="access_v1", refresh_token="refresh_v1")
         self._wait_until(lambda: len(statuses) == 1 and len(activities) == 1)
         self.assertEqual(resolved_uids, ["baby_xyz"])
+        self.assertEqual(resolved_names, ["Sam"])
         assert statuses[0] is not None
         self.assertEqual(statuses[0].state, SLEEP_STATE_ASLEEP)
         # Empty activity poll still emits (None, None) so the cloud source seeds cleanly
@@ -1115,10 +1133,17 @@ class NanitPipTests(unittest.TestCase):
             win._on_cloud_activity_events(now - 10.0, None)
             self.assertIsNotNone(win._canvas._pulse_color)
 
-            # Auth expiry clears stale cloud activity badges
+            # Auth expiry clears stale cloud activity badges and cloud-only baby name
+            win._on_nanit_baby_name_resolved("Sam")
+            self.assertEqual(win._canvas._baby_name, "Sam")
+            win._set_show_baby_name(False)
+            self.assertEqual(win._canvas._baby_name, "")
+            win._set_show_baby_name(True)
+            self.assertEqual(win._canvas._baby_name, "Sam")
             win._on_nanit_auth_expired("expired")
             self.assertEqual(win._canvas._motion_age_text, "")
             self.assertEqual(win._canvas._sound_age_text, "")
+            self.assertEqual(win._canvas._baby_name, "")
 
 
 if __name__ == "__main__":
