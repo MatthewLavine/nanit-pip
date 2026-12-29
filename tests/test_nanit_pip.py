@@ -670,6 +670,48 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual(st_lc.state, SLEEP_STATE_ATTENDED)
         self.assertEqual(st_lc.format_badge(now_ts=base + 40 * 60), "Attended 40m")
 
+        # 5. Short (<5m) ghost sleep blip between out-of-crib events collapses to real prior exit
+        ghost_payload = json.dumps(
+            {
+                "events": [
+                    {"uid": "g1", "key": "PUT_TO_SLEEP", "time": base},
+                    {"uid": "g2", "key": "WOKE_UP", "time": base + 33 * 60},
+                    {"uid": "g3", "key": "REMOVED", "time": base + 40 * 60},
+                    {"uid": "g4", "key": "PUT_TO_SLEEP", "time": base + 69 * 60},
+                    {"uid": "g5", "key": "REMOVED_ASLEEP", "time": base + 70 * 60 + 18},
+                    {"uid": "g6", "key": "PUT_IN_BED", "time": base + 80 * 60},
+                    {"uid": "g7", "key": "REMOVED", "time": base + 82 * 60},
+                ]
+            }
+        )
+        ghost_events = parse_activity_events(ghost_payload)
+        assert ghost_events is not None
+        now_after_blips = base + 138 * 60  # 1h 38m after g3 (base + 40m)
+        ghost_log = update_sleep_log({}, ghost_events, now=now_after_blips)
+        st_ghost = sleep_status_from_log(ghost_log.values(), now_ts=now_after_blips)
+        assert st_ghost is not None
+        self.assertEqual(st_ghost.state, SLEEP_STATE_OUT_OF_BED)
+        self.assertEqual(st_ghost.since_ts, base + 40 * 60)
+        self.assertEqual(st_ghost.format_badge(now_ts=now_after_blips), "Out of crib 1h 38m")
+
+        # A real >=5m nap between REMOVED events is NOT collapsed
+        real_nap_payload = json.dumps(
+            {
+                "events": [
+                    {"uid": "n1", "key": "REMOVED", "time": base},
+                    {"uid": "n2", "key": "PUT_TO_SLEEP", "time": base + 30 * 60},
+                    {"uid": "n3", "key": "REMOVED_ASLEEP", "time": base + 40 * 60},
+                ]
+            }
+        )
+        real_nap_events = parse_activity_events(real_nap_payload)
+        assert real_nap_events is not None
+        real_log = update_sleep_log({}, real_nap_events, now=base + 60 * 60)
+        st_real = sleep_status_from_log(real_log.values(), now_ts=base + 60 * 60)
+        assert st_real is not None
+        self.assertEqual(st_real.since_ts, base + 40 * 60)
+        self.assertEqual(st_real.format_badge(now_ts=base + 60 * 60), "Out of crib 20m")
+
     def _wait_until(self, predicate: Any, timeout_sec: float = 3.0) -> None:
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:

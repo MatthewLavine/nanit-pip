@@ -25,6 +25,7 @@ SLEEP_STATE_ATTENDED = "attended"
 
 SLEEP_LOG_RETENTION_HOURS = 48.0
 ATTENDED_SETTLE_SEC = 20 * 60.0
+MIN_SLEEP_SESSION_SEC = 5 * 60.0
 MIN_SURE_CONFIDENCE = 0.9
 INITIAL_EVENTS_LIMIT = 100
 FEED_LOOKBACK_SEC = 3600
@@ -271,6 +272,28 @@ def parse_babies_payload(payload: bytes | str) -> list[tuple[str, str]] | None:
     return result
 
 
+def _collapse_short_crib_blips(
+    state_events: list[SleepEvent],
+    min_session_sec: float = MIN_SLEEP_SESSION_SEC,
+) -> list[SleepEvent]:
+    """Drop brief (< min_session_sec) in-crib blips sandwiched between out-of-bed events."""
+    collapsed: list[SleepEvent] = []
+    for ev in state_events:
+        if sleep_state_of(ev) == SLEEP_STATE_OUT_OF_BED and collapsed:
+            idx = len(collapsed) - 1
+            while idx >= 0 and sleep_state_of(collapsed[idx]) != SLEEP_STATE_OUT_OF_BED:
+                idx -= 1
+            if idx == len(collapsed) - 1:
+                continue
+            if idx >= 0:
+                blip_start = collapsed[idx + 1].timestamp
+                if (ev.timestamp - blip_start) < min_session_sec:
+                    del collapsed[idx + 1 :]
+                    continue
+        collapsed.append(ev)
+    return collapsed
+
+
 def update_sleep_log(
     log: Mapping[str, SleepEvent],
     events: Iterable[SleepEvent],
@@ -297,16 +320,17 @@ def update_sleep_log(
         if is_trackable_sleep_event(ev):
             kept[ev.uid] = ev
     newest_any = max(kept.values(), key=_order_event, default=None)
-    newest_state = max(
+    ordered_state = sorted(
         (ev for ev in kept.values() if sleep_state_of(ev) is not None),
         key=_order_event,
-        default=None,
     )
+    collapsed_state = _collapse_short_crib_blips(ordered_state)
+    anchor_state = collapsed_state[-1] if collapsed_state else None
     cutoff = now - retention_hours * 3600.0
     return {
         uid: ev
         for uid, ev in kept.items()
-        if ev.timestamp >= cutoff or ev is newest_any or ev is newest_state
+        if ev.timestamp >= cutoff or ev is newest_any or ev is anchor_state
     }
 
 
@@ -314,6 +338,7 @@ def sleep_status_from_log(
     log: Iterable[SleepEvent],
     now_ts: float | None = None,
     settle_sec: float = ATTENDED_SETTLE_SEC,
+    min_session_sec: float = MIN_SLEEP_SESSION_SEC,
 ) -> SleepStatus | None:
     """Compute the active SleepStatus, showing 'Attended' for unsure recent visits."""
     items = tuple(log)
@@ -322,11 +347,12 @@ def sleep_status_from_log(
     now = time.time() if now_ts is None else now_ts
 
     newest_any = max(items, key=_order_event)
-    newest_state = max(
+    ordered_state = sorted(
         (ev for ev in items if sleep_state_of(ev) is not None),
         key=_order_event,
-        default=None,
     )
+    collapsed_state = _collapse_short_crib_blips(ordered_state, min_session_sec=min_session_sec)
+    newest_state = collapsed_state[-1] if collapsed_state else None
 
     # A plain VISIT newer than the last state change shows "Attended" during the
     # settle window, then falls back to the underlying state if no REMOVED arrives.
