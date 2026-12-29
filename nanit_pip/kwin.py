@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import tempfile
 import uuid
@@ -81,11 +82,13 @@ class KWinPositionReceiver(QObject):
         if len(parts) != 2:
             return
         try:
-            x = round(float(parts[0].strip()))
-            y = round(float(parts[1].strip()))
+            fx = float(parts[0].strip())
+            fy = float(parts[1].strip())
         except ValueError:
             return
-        self.position_received.emit(x, y)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return
+        self.position_received.emit(round(fx), round(fy))
 
 
 _BLUR_FN = None

@@ -221,6 +221,9 @@ class NanitPipTests(unittest.TestCase):
         rec.reportPosition("1420,84")
         rec.reportPosition("-50, 200.4")
         rec.reportPosition("invalid")
+        rec.reportPosition("inf, 10")
+        rec.reportPosition("10, -inf")
+        rec.reportPosition("nan, 20")
         self.assertEqual(received, [(1420, 84), (-50, 200)])
 
     def test_kwin_graceful_when_qtdbus_unavailable(self) -> None:
@@ -1331,6 +1334,69 @@ class NanitPipTests(unittest.TestCase):
 
             self.assertEqual(sleep_cfg.call_count, 1)
             self.assertTrue(sleep_cfg.call_args.kwargs["need_baby_name"])
+
+    def test_config_load_handles_corrupt_types_nulls_and_non_finite_values(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            creds_path = credentials_path_for(cfg_path)
+            cfg_path.write_text(
+                '{"stream_url": null, "api_url": 123, "baby_name": null, '
+                '"show_sensors": null, "show_sleep_status": "yes", "muted": null, '
+                '"temperature_unit": null, "volume": NaN, "opacity": Infinity, '
+                '"window_x": true, "window_y": Infinity, "window_width": "bad", '
+                '"window_height": false, "stale_timeout_sec": null, '
+                '"crop": {"x": null, "y": "oops", "w": NaN, "h": Infinity}}',
+                encoding="utf-8",
+            )
+            creds_path.write_text(
+                '{"nanit_cloud_email": null, "nanit_access_token": 99, '
+                '"nanit_refresh_token": null}',
+                encoding="utf-8",
+            )
+            loaded = AppConfig.load(cfg_path)
+            self.assertEqual(loaded.stream_url, "")
+            self.assertEqual(loaded.api_url, "")
+            self.assertEqual(loaded.baby_name, "")
+            self.assertEqual(loaded.nanit_cloud_email, "")
+            self.assertEqual(loaded.nanit_access_token, "")
+            self.assertEqual(loaded.nanit_refresh_token, "")
+            self.assertTrue(loaded.show_sensors)
+            self.assertTrue(loaded.show_sleep_status)
+            self.assertTrue(loaded.muted)
+            self.assertEqual(loaded.temperature_unit, "F")
+            self.assertAlmostEqual(loaded.volume, 0.7)
+            self.assertAlmostEqual(loaded.opacity, 1.0)
+            self.assertIsNone(loaded.window_x)
+            self.assertIsNone(loaded.window_y)
+            self.assertEqual(loaded.window_width, 440)
+            self.assertEqual(loaded.window_height, 280)
+            self.assertEqual(loaded.stale_timeout_sec, 10)
+            self.assertEqual(loaded.crop, CropRect(0.0, 0.0, 1.0, 1.0))
+
+            # Direct CropRect.clamped() also sanitizes non-finite inputs
+            clamped = CropRect(
+                x=float("nan"), y=float("-inf"), w=float("inf"), h=float("nan")
+            ).clamped()
+            self.assertEqual(clamped, CropRect(0.0, 0.0, 1.0, 1.0))
+
+            # Failed atomic write cleans up temporary files for both config and credentials
+            cfg = AppConfig(nanit_access_token="tok_a", nanit_refresh_token="tok_r")
+            with (
+                mock.patch("nanit_pip.config.Path.replace", side_effect=OSError("disk full")),
+                self.assertRaises(OSError),
+            ):
+                cfg.save(cfg_path)
+            self.assertFalse(cfg_path.with_suffix(".tmp").exists())
+
+            with (
+                mock.patch(
+                    "nanit_pip.config.Path.replace",
+                    side_effect=[None, OSError("disk full")],
+                ),
+                self.assertRaises(OSError),
+            ):
+                cfg.save(cfg_path)
+            self.assertFalse(creds_path.with_suffix(".tmp").exists())
 
 
 if __name__ == "__main__":

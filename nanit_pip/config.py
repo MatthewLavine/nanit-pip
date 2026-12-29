@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -23,21 +24,72 @@ def credentials_path_for(config_path: Path | None = None) -> Path:
 _CREDENTIAL_FIELDS = frozenset({"nanit_cloud_email", "nanit_access_token", "nanit_refresh_token"})
 
 
+def _safe_str(value: Any, default: str = "") -> str:
+    return value if isinstance(value, str) else default
+
+
+def _safe_bool(value: Any, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
+
+
+def _safe_float(value: Any, default: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _safe_int(value: Any, default: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    parsed = _safe_float(value, float("nan"))
+    return int(parsed) if math.isfinite(parsed) else default
+
+
+def _safe_optional_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value)
+    return None
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _write_private_json(path: Path, data: dict[str, Any]) -> None:
     """Atomically write JSON with 0600 permissions from creation on POSIX."""
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
     tmp_path = path.with_suffix(".tmp")
-    if os.name == "posix":
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, payload)
-        finally:
-            os.close(fd)
-    else:
-        tmp_path.write_bytes(payload)
-    tmp_path.replace(path)
+    try:
+        if os.name == "posix":
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                handle.write(payload)
+        else:
+            tmp_path.write_bytes(payload)
+        tmp_path.replace(path)
+    except BaseException:
+        _unlink_quietly(tmp_path)
+        raise
 
 
 @dataclass
@@ -50,10 +102,11 @@ class CropRect:
     h: float = 1.0
 
     def clamped(self, min_size: float = 0.05) -> CropRect:
-        w = max(min_size, min(1.0, float(self.w)))
-        h = max(min_size, min(1.0, float(self.h)))
-        x = max(0.0, min(1.0 - w, float(self.x)))
-        y = max(0.0, min(1.0 - h, float(self.y)))
+        ms = max(0.01, min(1.0, _safe_float(min_size, 0.05)))
+        w = max(ms, min(1.0, _safe_float(self.w, 1.0)))
+        h = max(ms, min(1.0, _safe_float(self.h, 1.0)))
+        x = max(0.0, min(1.0 - w, _safe_float(self.x, 0.0)))
+        y = max(0.0, min(1.0 - h, _safe_float(self.y, 0.0)))
         return CropRect(x=round(x, 5), y=round(y, 5), w=round(w, 5), h=round(h, 5))
 
     def is_full_frame(self) -> bool:
@@ -118,56 +171,58 @@ class AppConfig:
         crop_raw = raw.get("crop")
         if isinstance(crop_raw, dict):
             crop = CropRect(
-                x=float(crop_raw.get("x", 0.0)),
-                y=float(crop_raw.get("y", 0.0)),
-                w=float(crop_raw.get("w", 1.0)),
-                h=float(crop_raw.get("h", 1.0)),
+                x=_safe_float(crop_raw.get("x"), 0.0),
+                y=_safe_float(crop_raw.get("y"), 0.0),
+                w=_safe_float(crop_raw.get("w"), 1.0),
+                h=_safe_float(crop_raw.get("h"), 1.0),
             ).clamped()
         else:
             crop = CropRect()
 
-        raw_x = raw.get("window_x")
-        raw_y = raw.get("window_y")
-        window_x = int(raw_x) if isinstance(raw_x, (int, float)) else None
-        window_y = int(raw_y) if isinstance(raw_y, (int, float)) else None
+        window_x = _safe_optional_int(raw.get("window_x"))
+        window_y = _safe_optional_int(raw.get("window_y"))
 
-        raw_unit = str(raw.get("temperature_unit", "F")).upper()
+        raw_unit = _safe_str(raw.get("temperature_unit"), "F").upper()
         temperature_unit = "C" if raw_unit == "C" else "F"
 
         has_legacy_creds = any(field in raw for field in _CREDENTIAL_FIELDS)
-        email = str(creds_raw.get("nanit_cloud_email", "") or raw.get("nanit_cloud_email", ""))
-        access = str(creds_raw.get("nanit_access_token", "") or raw.get("nanit_access_token", ""))
-        refresh = str(
-            creds_raw.get("nanit_refresh_token", "") or raw.get("nanit_refresh_token", "")
+        email = _safe_str(creds_raw.get("nanit_cloud_email")) or _safe_str(
+            raw.get("nanit_cloud_email")
+        )
+        access = _safe_str(creds_raw.get("nanit_access_token")) or _safe_str(
+            raw.get("nanit_access_token")
+        )
+        refresh = _safe_str(creds_raw.get("nanit_refresh_token")) or _safe_str(
+            raw.get("nanit_refresh_token")
         )
 
         cfg = cls(
-            stream_url=str(raw.get("stream_url", "")),
-            api_url=str(raw.get("api_url", "")),
-            show_sensors=bool(raw.get("show_sensors", True)),
+            stream_url=_safe_str(raw.get("stream_url")),
+            api_url=_safe_str(raw.get("api_url")),
+            show_sensors=_safe_bool(raw.get("show_sensors"), True),
             temperature_unit=temperature_unit,
-            show_sleep_status=bool(raw.get("show_sleep_status", True)),
-            show_activity_indicators=bool(raw.get("show_activity_indicators", True)),
-            show_baby_name=bool(raw.get("show_baby_name", True)),
-            baby_name=str(raw.get("baby_name", "")).strip(),
+            show_sleep_status=_safe_bool(raw.get("show_sleep_status"), True),
+            show_activity_indicators=_safe_bool(raw.get("show_activity_indicators"), True),
+            show_baby_name=_safe_bool(raw.get("show_baby_name"), True),
+            baby_name=_safe_str(raw.get("baby_name")).strip(),
             nanit_cloud_email=email,
             nanit_access_token=access,
             nanit_refresh_token=refresh,
-            nanit_baby_uid=str(raw.get("nanit_baby_uid", "")),
+            nanit_baby_uid=_safe_str(raw.get("nanit_baby_uid")),
             crop=crop,
-            always_on_top=bool(raw.get("always_on_top", True)),
-            on_all_desktops=bool(raw.get("on_all_desktops", True)),
-            skip_taskbar=bool(raw.get("skip_taskbar", False)),
-            lock_aspect_ratio=bool(raw.get("lock_aspect_ratio", True)),
-            muted=bool(raw.get("muted", True)),
-            volume=max(0.0, min(1.0, float(raw.get("volume", 0.7)))),
-            opacity=max(0.35, min(1.0, float(raw.get("opacity", 1.0)))),
+            always_on_top=_safe_bool(raw.get("always_on_top"), True),
+            on_all_desktops=_safe_bool(raw.get("on_all_desktops"), True),
+            skip_taskbar=_safe_bool(raw.get("skip_taskbar"), False),
+            lock_aspect_ratio=_safe_bool(raw.get("lock_aspect_ratio"), True),
+            muted=_safe_bool(raw.get("muted"), True),
+            volume=max(0.0, min(1.0, _safe_float(raw.get("volume"), 0.7))),
+            opacity=max(0.35, min(1.0, _safe_float(raw.get("opacity"), 1.0))),
             window_x=window_x,
             window_y=window_y,
-            window_width=max(200, min(2560, int(raw.get("window_width", 440)))),
-            window_height=max(140, min(1440, int(raw.get("window_height", 280)))),
-            demo_mode=bool(raw.get("demo_mode", False)),
-            stale_timeout_sec=max(4, min(60, int(raw.get("stale_timeout_sec", 10)))),
+            window_width=max(200, min(2560, _safe_int(raw.get("window_width"), 440))),
+            window_height=max(140, min(1440, _safe_int(raw.get("window_height"), 280))),
+            demo_mode=_safe_bool(raw.get("demo_mode"), False),
+            stale_timeout_sec=max(4, min(60, _safe_int(raw.get("stale_timeout_sec"), 10))),
         )
         # Migrate any legacy tokens out of config.json into credentials.json.
         if has_legacy_creds:
@@ -189,8 +244,12 @@ class AppConfig:
         all_data = asdict(self)
         cfg_data = {k: v for k, v in all_data.items() if k not in _CREDENTIAL_FIELDS}
         tmp_path = cfg_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
-        tmp_path.replace(cfg_path)
+        try:
+            tmp_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+            tmp_path.replace(cfg_path)
+        except BaseException:
+            _unlink_quietly(tmp_path)
+            raise
 
         if self.has_nanit_cloud_auth():
             creds_data = {
