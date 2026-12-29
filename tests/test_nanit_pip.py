@@ -36,10 +36,13 @@ from nanit_pip.kwin import (
     _build_kwin_js,
 )
 from nanit_pip.sensors import (
+    ActivityPoller,
     SensorReading,
+    derive_history_events_url,
     derive_history_sensor_url,
     derive_status_url,
     extract_baby_uid,
+    parse_history_events_payload,
     parse_history_payload,
     parse_status_payload,
 )
@@ -53,6 +56,8 @@ from nanit_pip.sleep import (
     NanitAuthClient,
     SleepPoller,
     SleepStatus,
+    extract_latest_activity,
+    format_activity_age,
     format_sleep_duration,
     parse_activity_events,
     parse_babies_payload,
@@ -90,6 +95,7 @@ class NanitPipTests(unittest.TestCase):
                 show_sensors=True,
                 temperature_unit="C",
                 show_sleep_status=False,
+                show_activity_indicators=False,
                 nanit_cloud_email="parent@example.com",
                 nanit_access_token="tok_access",
                 nanit_refresh_token="tok_refresh",
@@ -129,6 +135,7 @@ class NanitPipTests(unittest.TestCase):
             self.assertTrue(loaded.show_sensors)
             self.assertEqual(loaded.temperature_unit, "C")
             self.assertFalse(loaded.show_sleep_status)
+            self.assertFalse(loaded.show_activity_indicators)
             self.assertEqual(loaded.nanit_cloud_email, "parent@example.com")
             self.assertEqual(loaded.nanit_access_token, "tok_access")
             self.assertEqual(loaded.nanit_refresh_token, "tok_refresh")
@@ -362,14 +369,26 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual(win.height(), 450)
         self.assertLessEqual(abs(win.width() - round(450 * crop_aspect)), 1)
 
-        # Demo mode populates sensor and sleep badges and respects updates
+        # Demo mode populates sensor, sleep, and activity badges and respects updates
         self.assertIn("°F", win._canvas._sensor_text)
         self.assertIn("%", win._canvas._sensor_text)
         self.assertEqual(win._canvas._sleep_text, "Asleep 42m")
+        self.assertEqual(win._canvas._motion_age_text, "now")
+        self.assertEqual(win._canvas._sound_age_text, "2m")
         win._on_sensor_reading(SensorReading(temperature_c=20.0, humidity=52.0))
         self.assertEqual(win._canvas._sensor_text, "68.0°F · 52%")
         win._on_sleep_status(SleepStatus(state=SLEEP_STATE_AWAKE, since_ts=time.time() - 19 * 60))
         self.assertEqual(win._canvas._sleep_text, "Awake 19m")
+        # Fresh motion/sound events trigger subtle border pulse; stale events hide the pill
+        win._on_activity_events(time.time() - 5.0, None)
+        self.assertIsNotNone(win._canvas._pulse_color)
+        win._on_activity_events(None, time.time() - 3.0)
+        self.assertIsNotNone(win._canvas._pulse_color)
+        win._last_motion_ts = time.time() - 400.0
+        win._last_sound_ts = time.time() - 400.0
+        win._refresh_activity_badges()
+        self.assertEqual(win._canvas._motion_age_text, "")
+        self.assertEqual(win._canvas._sound_age_text, "")
         # Narrow window wraps sleep pill cleanly without errors
         win.resize(210, 210)
         self._app.processEvents()
@@ -382,12 +401,14 @@ class NanitPipTests(unittest.TestCase):
         dlg.opacity_slider.setValue(85)
         dlg.unit_combo.setCurrentIndex(1)
         dlg.show_sleep_cb.setChecked(False)
+        dlg.show_activity_cb.setChecked(False)
         self.assertTrue(seen)
         self.assertAlmostEqual(seen[-1], 0.85, places=4)
         dlg.apply_to_config(cfg)
         self.assertAlmostEqual(cfg.opacity, 0.85, places=4)
         self.assertEqual(cfg.temperature_unit, "C")
         self.assertFalse(cfg.show_sleep_status)
+        self.assertFalse(cfg.show_activity_indicators)
 
     def test_connecting_and_reconnecting_badges(self) -> None:
         cfg = AppConfig(
@@ -881,6 +902,88 @@ class NanitPipTests(unittest.TestCase):
         cancel_dlg.password_edit.setText("secret-cancelled")
         cancel_dlg.reject()
         self.assertEqual(cancel_dlg.password_edit.text(), "")
+
+    def test_motion_and_sound_activity_parsing_and_poller(self) -> None:
+        self.assertEqual(format_activity_age(-2.0), "now")
+        self.assertEqual(format_activity_age(45.0), "now")
+        self.assertEqual(format_activity_age(60.0), "1m")
+        self.assertEqual(format_activity_age(250.0), "4m")
+
+        ev_url = derive_history_events_url(
+            "http://192.168.1.50:8080/api/status", "baby123", now_ts=1700001000
+        )
+        self.assertEqual(
+            ev_url,
+            "http://192.168.1.50:8080/api/history/events/baby123"
+            "?start=1700000400&end=1700001060&limit=50",
+        )
+
+        raw_hist = json.dumps(
+            {
+                "baby_uid": "baby123",
+                "events": [
+                    {"timestamp": 1000, "event_type": "motion"},
+                    {"timestamp": 1050, "event_type": "sound"},
+                    {"timestamp": 1120, "event_type": "MOTION"},
+                ],
+            }
+        )
+        self.assertEqual(parse_history_events_payload(raw_hist), (1120.0, 1050.0))
+        self.assertIsNone(parse_history_events_payload("bad-json"))
+
+        cloud_events = parse_activity_events(
+            json.dumps(
+                {
+                    "events": [
+                        {"uid": "m1", "key": "MOTION", "time": 2000},
+                        {"uid": "s1", "key": "SOUND", "time": 2040},
+                        {"uid": "f1", "key": "FELL_ASLEEP", "time": 2050},
+                    ]
+                }
+            )
+        )
+        assert cloud_events is not None
+        self.assertEqual(extract_latest_activity(cloud_events), (2000.0, 2040.0))
+
+        # End-to-end ActivityPoller against local HTTP server
+        class _EventsHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/history/events/baby123"):
+                    raw = json.dumps(
+                        {
+                            "baby_uid": "baby123",
+                            "events": [
+                                {"timestamp": 1700000500, "event_type": "motion"},
+                                {"timestamp": 1700000540, "event_type": "sound"},
+                            ],
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = HTTPServer(("127.0.0.1", 0), _EventsHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        poller = ActivityPoller(interval_ms=60_000)
+        self.addCleanup(poller.stop)
+        received: list[tuple[float | None, float | None]] = []
+        poller.activity_updated.connect(lambda m, s: received.append((m, s)))
+        poller.configure(f"http://127.0.0.1:{port}/api/status", "baby123")
+        self._wait_until(lambda: len(received) == 1)
+        self.assertEqual(received[0], (1700000500.0, 1700000540.0))
 
 
 if __name__ == "__main__":

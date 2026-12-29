@@ -206,6 +206,10 @@ class SettingsDialog(QDialog):
         self.show_sleep_cb.setChecked(config.show_sleep_status)
         form.addRow("Sleep overlay:", self.show_sleep_cb)
 
+        self.show_activity_cb = QCheckBox("Show subtle motion & sound activity indicators")
+        self.show_activity_cb.setChecked(config.show_activity_indicators)
+        form.addRow("Activity:", self.show_activity_cb)
+
         cloud_row = QHBoxLayout()
         self.nanit_auth_status_label = QLabel("")
         self.nanit_auth_btn = QPushButton("")
@@ -318,6 +322,7 @@ class SettingsDialog(QDialog):
         config.show_sensors = self.show_sensors_cb.isChecked()
         config.temperature_unit = "C" if self.unit_combo.currentIndex() == 1 else "F"
         config.show_sleep_status = self.show_sleep_cb.isChecked()
+        config.show_activity_indicators = self.show_activity_cb.isChecked()
         config.nanit_cloud_email = self._nanit_email
         config.nanit_access_token = self._nanit_access_token
         config.nanit_refresh_token = self._nanit_refresh_token

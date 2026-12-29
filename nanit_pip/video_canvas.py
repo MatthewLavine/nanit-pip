@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+import math
+import time
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -12,6 +15,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QPolygonF,
 )
 from PySide6.QtWidgets import QWidget
 
@@ -50,6 +54,15 @@ class VideoCanvas(QWidget):
         self._sensor_text = ""
         self._sleep_text = ""
         self._sleep_dot_color = QColor(129, 140, 248)
+        self._motion_age_text = ""
+        self._sound_age_text = ""
+
+        self._pulse_color: QColor | None = None
+        self._pulse_started_at = 0.0
+        self._pulse_duration_sec = 8.0
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(50)
+        self._pulse_timer.timeout.connect(self._on_pulse_tick)
 
         # Interactive crop drag state
         self._drag_mode: str | None = (
@@ -115,6 +128,37 @@ class VideoCanvas(QWidget):
             self._sleep_text = text
             self._sleep_dot_color = color
             self.update()
+
+    def set_activity_badges(self, motion_text: str = "", sound_text: str = "") -> None:
+        if self._motion_age_text != motion_text or self._sound_age_text != sound_text:
+            self._motion_age_text = motion_text
+            self._sound_age_text = sound_text
+            self.update()
+
+    def trigger_activity_pulse(self, kind: str) -> None:
+        if kind == "sound":
+            self._pulse_color = QColor(251, 146, 60)
+        else:
+            self._pulse_color = QColor(56, 189, 248)
+        self._pulse_started_at = time.monotonic()
+        if not self._pulse_timer.isActive():
+            self._pulse_timer.start()
+        self.update()
+
+    def clear_activity_pulse(self) -> None:
+        self._pulse_timer.stop()
+        if self._pulse_color is not None:
+            self._pulse_color = None
+            self.update()
+
+    def _on_pulse_tick(self) -> None:
+        if self._pulse_color is None:
+            self._pulse_timer.stop()
+            return
+        if (time.monotonic() - self._pulse_started_at) >= self._pulse_duration_sec:
+            self._pulse_color = None
+            self._pulse_timer.stop()
+        self.update()
 
     def set_status(
         self,
@@ -268,12 +312,10 @@ class VideoCanvas(QWidget):
             status_rect = self._paint_status_badge(p, w_rect)
             left_edge = status_rect.right() if not status_rect.isNull() else 0.0
             sensor_rect = self._paint_sensor_badge(p, w_rect, left_edge)
-            self._paint_sleep_badge(p, w_rect, status_rect, sensor_rect)
+            sleep_rect = self._paint_sleep_badge(p, w_rect, status_rect, sensor_rect)
+            self._paint_activity_badge(p, w_rect, status_rect, sleep_rect, sensor_rect)
 
-        # Subtle crisp outer border so floating window is always legible over dark apps
-        p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRect(w_rect.adjusted(0.5, 0.5, -0.5, -0.5))
+        self._paint_outer_border(p, w_rect)
         p.end()
 
     def _paint_normal_mode(self, p: QPainter, w_rect: QRectF) -> None:
@@ -441,9 +483,9 @@ class VideoCanvas(QWidget):
         w_rect: QRectF,
         status_rect: QRectF,
         sensor_rect: QRectF,
-    ) -> None:
+    ) -> QRectF:
         if not self._sleep_text:
-            return
+            return QRectF()
         font = QFont()
         font.setPointSize(9)
         font.setBold(True)
@@ -474,7 +516,7 @@ class VideoCanvas(QWidget):
 
         max_w = w_rect.right() - pill_x - 10.0
         if max_w < dot_r * 2 + pad_x * 2 or pill_y + th > w_rect.bottom() - 8.0:
-            return
+            return QRectF()
         pill_w = min(pill_w, max_w)
         pill = QRectF(pill_x, pill_y, pill_w, th)
 
@@ -494,6 +536,152 @@ class VideoCanvas(QWidget):
         text_rect = QRectF(text_left, pill.top(), text_avail + 2, pill.height())
         p.setPen(QColor(226, 232, 240))
         p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+        return pill
+
+    def _draw_motion_icon(self, p: QPainter, cx: float, cy: float, color: QColor) -> None:
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        p.drawEllipse(QPointF(cx, cy), 1.8, 1.8)
+        pen = QPen(color, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        # Subtle symmetric motion arcs around the center dot
+        inner = QRectF(cx - 4.2, cy - 4.2, 8.4, 8.4)
+        p.drawArc(inner, 140 * 16, 80 * 16)
+        p.drawArc(inner, -40 * 16, 80 * 16)
+        outer = QRectF(cx - 6.6, cy - 6.6, 13.2, 13.2)
+        p.drawArc(outer, 148 * 16, 64 * 16)
+        p.drawArc(outer, -32 * 16, 64 * 16)
+        p.restore()
+
+    def _draw_sound_icon(self, p: QPainter, cx: float, cy: float, color: QColor) -> None:
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        speaker = QPolygonF(
+            [
+                QPointF(cx - 5.2, cy - 2.0),
+                QPointF(cx - 2.6, cy - 2.0),
+                QPointF(cx + 0.2, cy - 4.4),
+                QPointF(cx + 0.2, cy + 4.4),
+                QPointF(cx - 2.6, cy + 2.0),
+                QPointF(cx - 5.2, cy + 2.0),
+            ]
+        )
+        p.drawPolygon(speaker)
+        pen = QPen(color, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        wave1 = QRectF(cx - 1.4, cy - 3.0, 5.4, 6.0)
+        p.drawArc(wave1, -45 * 16, 90 * 16)
+        wave2 = QRectF(cx - 0.6, cy - 5.0, 7.6, 10.0)
+        p.drawArc(wave2, -45 * 16, 90 * 16)
+        p.restore()
+
+    def _paint_activity_badge(
+        self,
+        p: QPainter,
+        w_rect: QRectF,
+        status_rect: QRectF,
+        sleep_rect: QRectF,
+        sensor_rect: QRectF,
+    ) -> None:
+        items: list[tuple[str, str, QColor]] = []
+        if self._motion_age_text:
+            items.append(("motion", self._motion_age_text, QColor(56, 189, 248)))
+        if self._sound_age_text:
+            items.append(("sound", self._sound_age_text, QColor(251, 146, 60)))
+        if not items:
+            return
+
+        font = QFont()
+        font.setPointSizeF(8.5)
+        font.setBold(True)
+        p.setFont(font)
+        fm = p.fontMetrics()
+
+        pad_x = 8.0
+        icon_w = 13.0
+        icon_gap = 4.0
+        sep = " · "
+        sep_w = float(fm.horizontalAdvance(sep))
+
+        content_w = 0.0
+        for idx, (_, label, _) in enumerate(items):
+            if idx > 0:
+                content_w += sep_w
+            content_w += icon_w + icon_gap + float(fm.horizontalAdvance(label))
+
+        pill_w = pad_x + content_w + pad_x
+        th = fm.height() + 7
+        pill_x = w_rect.right() - pill_w - 10.0
+        pill_y = (sensor_rect.bottom() + 6.0) if not sensor_rect.isNull() else 8.0
+
+        cand = QRectF(pill_x, pill_y, pill_w, th)
+        blockers = [r for r in (status_rect, sleep_rect) if not r.isNull()]
+        for blocker in blockers:
+            if cand.intersects(blocker.adjusted(-6.0, -4.0, 6.0, 4.0)):
+                pill_y = max(r.bottom() for r in blockers) + 6.0
+                cand = QRectF(pill_x, pill_y, pill_w, th)
+                break
+
+        if pill_x < 10.0 or pill_y + th > w_rect.bottom() - 12.0:
+            return
+
+        p.setPen(QPen(QColor(148, 163, 184, 70), 1.0))
+        p.setBrush(QColor(15, 23, 42, 185))
+        p.drawRoundedRect(cand, 6, 6)
+
+        cursor_x = cand.left() + pad_x
+        cy = cand.center().y()
+        for idx, (kind, label, color) in enumerate(items):
+            if idx > 0:
+                sep_rect = QRectF(cursor_x, cand.top(), sep_w + 1.0, cand.height())
+                p.setPen(QColor(148, 163, 184, 180))
+                p.drawText(
+                    sep_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    sep,
+                )
+                cursor_x += sep_w
+            icon_cx = cursor_x + icon_w * 0.5
+            if kind == "motion":
+                self._draw_motion_icon(p, icon_cx, cy, color)
+            else:
+                self._draw_sound_icon(p, icon_cx, cy, color)
+            cursor_x += icon_w + icon_gap
+            tw = float(fm.horizontalAdvance(label))
+            text_rect = QRectF(cursor_x, cand.top(), tw + 2.0, cand.height())
+            p.setPen(QColor(226, 232, 240))
+            p.drawText(
+                text_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                label,
+            )
+            cursor_x += tw
+
+    def _paint_outer_border(self, p: QPainter, w_rect: QRectF) -> None:
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if not self._crop_mode and self._pulse_color is not None:
+            elapsed = time.monotonic() - self._pulse_started_at
+            if 0.0 <= elapsed < self._pulse_duration_sec:
+                progress = elapsed / self._pulse_duration_sec
+                breath = 0.55 + 0.45 * (math.sin(progress * math.pi * 4.0) ** 2)
+                strength = (1.0 - progress) * breath
+                outer = QColor(self._pulse_color)
+                outer.setAlpha(round(175 * strength))
+                p.setPen(QPen(outer, 2.0))
+                p.drawRect(w_rect.adjusted(1.0, 1.0, -1.0, -1.0))
+                halo = QColor(self._pulse_color)
+                halo.setAlpha(round(55 * strength))
+                p.setPen(QPen(halo, 1.5))
+                p.drawRect(w_rect.adjusted(2.5, 2.5, -2.5, -2.5))
+                return
+
+        # Subtle crisp outer border so floating window is always legible over dark apps
+        p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+        p.drawRect(w_rect.adjusted(0.5, 0.5, -0.5, -0.5))
 
     # ------------------------------------------------------------------ mouse events
     def mousePressEvent(self, event: QMouseEvent) -> None:

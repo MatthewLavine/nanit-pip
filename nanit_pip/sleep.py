@@ -136,6 +136,30 @@ def format_sleep_duration(elapsed_sec: float) -> str:
     return f"{hours}h {rem}m"
 
 
+def format_activity_age(elapsed_sec: float) -> str:
+    """Format recent motion/sound age compactly (e.g. 'now', '1m', '4m')."""
+    secs = max(0.0, float(elapsed_sec))
+    if secs < 60.0:
+        return "now"
+    return f"{int(secs // 60.0)}m"
+
+
+def extract_latest_activity(
+    events: Iterable[SleepEvent],
+) -> tuple[float | None, float | None]:
+    """Extract the newest (motion_ts, sound_ts) from parsed Nanit timeline events."""
+    latest_motion: float | None = None
+    latest_sound: float | None = None
+    for ev in events:
+        if ev.key == "MOTION":
+            if latest_motion is None or ev.timestamp > latest_motion:
+                latest_motion = ev.timestamp
+        elif ev.key == "SOUND":
+            if latest_sound is None or ev.timestamp > latest_sound:
+                latest_sound = ev.timestamp
+    return (latest_motion, latest_sound)
+
+
 def sleep_state_of(event: SleepEvent) -> str | None:
     """Return the sleep state started by this event, or None if it does not change state."""
     return _SLEEP_STATE_BY_EVENT.get(event.detail_key) or _SLEEP_STATE_BY_EVENT.get(event.key)
@@ -538,6 +562,7 @@ class SleepPoller(QObject):
     """Periodically polls Nanit's cloud activity timeline for asleep/awake status."""
 
     status_updated = Signal(object)  # SleepStatus | None
+    activity_updated = Signal(object, object)  # (last_motion_ts | None, last_sound_ts | None)
     tokens_updated = Signal(str, str)  # (access_token, refresh_token)
     baby_uid_resolved = Signal(str)
     auth_expired = Signal(str)
@@ -707,6 +732,9 @@ class SleepPoller(QObject):
             if kind == "events":
                 self._did_initial_events_fetch = True
             self.status_updated.emit(sleep_status_from_log(self._sleep_log.values(), now_ts=now))
+            motion_ts, sound_ts = extract_latest_activity(events)
+            if motion_ts is not None or sound_ts is not None:
+                self.activity_updated.emit(motion_ts, sound_ts)
         finally:
             reply.deleteLater()
 

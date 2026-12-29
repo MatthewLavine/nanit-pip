@@ -51,14 +51,18 @@ from .kwin import (
     set_blur_behind,
 )
 from .sensors import (
+    ActivityPoller,
     SensorPoller,
     SensorReading,
     derive_status_url,
     extract_baby_uid,
 )
 from .settings_dialog import SettingsDialog
-from .sleep import SLEEP_STATE_ASLEEP, SleepPoller, SleepStatus
+from .sleep import SLEEP_STATE_ASLEEP, SleepPoller, SleepStatus, format_activity_age
 from .video_canvas import VideoCanvas
+
+ACTIVITY_VISIBLE_SEC = 5 * 60.0
+ACTIVITY_PULSE_MAX_AGE_SEC = 90.0
 
 HUD_STYLE = """
 QFrame#HudBar {
@@ -262,17 +266,25 @@ class NanitPipWindow(QWidget):
         self._sensor_poller = SensorPoller(self)
         self._sensor_poller.reading_updated.connect(self._on_sensor_reading)
 
+        # Live motion & sound activity poller (nanit-web /api/history/events)
+        self._last_motion_ts: float | None = None
+        self._last_sound_ts: float | None = None
+        self._activity_seeded = False
+        self._activity_poller = ActivityPoller(self)
+        self._activity_poller.activity_updated.connect(self._on_activity_events)
+
         # Live asleep/awake timeline poller (Nanit Cloud API)
         self._latest_sleep_status: SleepStatus | None = None
         self._sleep_poller = SleepPoller(self)
         self._sleep_poller.status_updated.connect(self._on_sleep_status)
+        self._sleep_poller.activity_updated.connect(self._on_activity_events)
         self._sleep_poller.tokens_updated.connect(self._on_nanit_tokens_updated)
         self._sleep_poller.baby_uid_resolved.connect(self._on_nanit_baby_uid_resolved)
         self._sleep_poller.auth_expired.connect(self._on_nanit_auth_expired)
 
         self._sleep_tick_timer = QTimer(self)
         self._sleep_tick_timer.setInterval(15_000)
-        self._sleep_tick_timer.timeout.connect(self._refresh_sleep_badge)
+        self._sleep_tick_timer.timeout.connect(self._on_overlay_tick)
         self._sleep_tick_timer.start()
 
         # System tray icon
@@ -734,6 +746,7 @@ class NanitPipWindow(QWidget):
 
         self._restart_sensor_polling()
         self._restart_sleep_polling()
+        self._restart_activity_polling()
 
         if self._config.demo_mode:
             self._reset_player()
@@ -942,6 +955,7 @@ class NanitPipWindow(QWidget):
         if baby_uid and self._config.nanit_baby_uid != baby_uid:
             self._config.nanit_baby_uid = baby_uid
             self._config.save()
+            self._restart_activity_polling()
 
     def _on_nanit_auth_expired(self, _reason: str) -> None:
         self._config.nanit_access_token = ""
@@ -955,6 +969,88 @@ class NanitPipWindow(QWidget):
         self._config.save()
         self._restart_sleep_polling()
 
+    # ------------------------------------------------------------------ Motion & sound activity
+    def _on_overlay_tick(self) -> None:
+        self._refresh_sleep_badge()
+        self._refresh_activity_badges()
+
+    def _restart_activity_polling(self) -> None:
+        self._activity_poller.stop()
+        self._last_motion_ts = None
+        self._last_sound_ts = None
+        self._activity_seeded = False
+        self._canvas.clear_activity_pulse()
+        if not self._config.show_activity_indicators:
+            self._canvas.set_activity_badges("", "")
+            return
+        if self._config.demo_mode:
+            now = time.time()
+            self._last_motion_ts = now - 35.0
+            self._last_sound_ts = now - 135.0
+            self._activity_seeded = True
+            self._refresh_activity_badges()
+            return
+        self._canvas.set_activity_badges("", "")
+        status_url = derive_status_url(self._config.stream_url, self._config.api_url)
+        baby_uid = extract_baby_uid(self._config.stream_url) or self._config.nanit_baby_uid
+        if status_url and baby_uid:
+            self._activity_poller.configure(status_url, baby_uid)
+
+    def _on_activity_events(
+        self,
+        motion_ts: float | None,
+        sound_ts: float | None,
+    ) -> None:
+        now = time.time()
+        new_motion = motion_ts is not None and (
+            self._last_motion_ts is None or motion_ts > self._last_motion_ts
+        )
+        new_sound = sound_ts is not None and (
+            self._last_sound_ts is None or sound_ts > self._last_sound_ts
+        )
+        if new_motion and motion_ts is not None:
+            self._last_motion_ts = motion_ts
+        if new_sound and sound_ts is not None:
+            self._last_sound_ts = sound_ts
+
+        if self._activity_seeded and self._config.show_activity_indicators:
+            if (
+                new_sound
+                and sound_ts is not None
+                and (now - sound_ts) <= ACTIVITY_PULSE_MAX_AGE_SEC
+            ):
+                self._canvas.trigger_activity_pulse("sound")
+            elif (
+                new_motion
+                and motion_ts is not None
+                and (now - motion_ts) <= ACTIVITY_PULSE_MAX_AGE_SEC
+            ):
+                self._canvas.trigger_activity_pulse("motion")
+        self._activity_seeded = True
+        self._refresh_activity_badges()
+
+    def _refresh_activity_badges(self) -> None:
+        if not self._config.show_activity_indicators:
+            self._canvas.set_activity_badges("", "")
+            return
+        now = time.time()
+        motion_text = ""
+        if self._last_motion_ts is not None:
+            age = max(0.0, now - self._last_motion_ts)
+            if age < ACTIVITY_VISIBLE_SEC:
+                motion_text = format_activity_age(age)
+        sound_text = ""
+        if self._last_sound_ts is not None:
+            age = max(0.0, now - self._last_sound_ts)
+            if age < ACTIVITY_VISIBLE_SEC:
+                sound_text = format_activity_age(age)
+        self._canvas.set_activity_badges(motion_text, sound_text)
+
+    def _set_show_activity_indicators(self, enabled: bool) -> None:
+        self._config.show_activity_indicators = bool(enabled)
+        self._config.save()
+        self._restart_activity_polling()
+
     # ------------------------------------------------------------------ Settings & menus
     def open_settings(self) -> None:
         dlg = SettingsDialog(self._config, self)
@@ -964,6 +1060,7 @@ class NanitPipWindow(QWidget):
             old_api_url = self._config.api_url
             old_show_sensors = self._config.show_sensors
             old_show_sleep = self._config.show_sleep_status
+            old_show_activity = self._config.show_activity_indicators
             old_access = self._config.nanit_access_token
             old_refresh = self._config.nanit_refresh_token
             old_demo = self._config.demo_mode
@@ -993,6 +1090,13 @@ class NanitPipWindow(QWidget):
                     self._restart_sleep_polling()
                 else:
                     self._refresh_sleep_badge()
+                if (
+                    self._config.api_url != old_api_url
+                    or self._config.show_activity_indicators != old_show_activity
+                ):
+                    self._restart_activity_polling()
+                else:
+                    self._refresh_activity_badges()
         else:
             # Revert live opacity preview if user cancelled
             self._apply_surface_opacity(self._config.opacity)
@@ -1028,6 +1132,11 @@ class NanitPipWindow(QWidget):
         act_sleep.setCheckable(True)
         act_sleep.setChecked(self._config.show_sleep_status)
         act_sleep.triggered.connect(self._set_show_sleep_status)
+
+        act_activity = menu.addAction("Show Motion & Sound")
+        act_activity.setCheckable(True)
+        act_activity.setChecked(self._config.show_activity_indicators)
+        act_activity.triggered.connect(self._set_show_activity_indicators)
 
         menu.addSeparator()
 
@@ -1241,8 +1350,10 @@ class NanitPipWindow(QWidget):
 
     def _finalize_quit(self) -> None:
         self._sensor_poller.stop()
+        self._activity_poller.stop()
         self._sleep_poller.stop()
         self._sleep_tick_timer.stop()
+        self._canvas.clear_activity_pulse()
         self._player.stop()
         self._demo_timer.stop()
         if self._tray is not None:
