@@ -944,6 +944,7 @@ class NanitPipWindow(QWidget):
         if not self._want_cloud_sleep_poller():
             self._canvas.set_sleep_badge("")
             self._refresh_activity_badges()
+            self._maybe_fetch_cloud_baby_name()
             return
         self._canvas.set_sleep_badge("")
         self._refresh_activity_badges()
@@ -1013,16 +1014,29 @@ class NanitPipWindow(QWidget):
     def _refresh_baby_name_badge(self) -> None:
         self._canvas.set_baby_name(self._effective_baby_name())
 
+    def _maybe_fetch_cloud_baby_name(self) -> None:
+        if (
+            self._config.demo_mode
+            or not self._config.show_baby_name
+            or bool(self._config.baby_name.strip())
+            or bool(self._detected_baby_name)
+            or not self._config.has_nanit_cloud_auth()
+        ):
+            return
+        if self._sleep_poller_active:
+            self._sleep_poller.request_baby_name()
+        else:
+            baby_uid = extract_baby_uid(self._config.stream_url) or self._config.nanit_baby_uid
+            self._sleep_poller.fetch_baby_name_once(
+                access_token=self._config.nanit_access_token,
+                refresh_token=self._config.nanit_refresh_token,
+                baby_uid=baby_uid,
+            )
+
     def _set_show_baby_name(self, enabled: bool) -> None:
         self._config.show_baby_name = bool(enabled)
         self._config.save()
-        if (
-            self._config.show_baby_name
-            and not self._config.baby_name
-            and not self._detected_baby_name
-            and self._sleep_poller_active
-        ):
-            self._sleep_poller.request_baby_name()
+        self._maybe_fetch_cloud_baby_name()
         self._refresh_baby_name_badge()
 
     def _on_nanit_auth_expired(self, _reason: str) -> None:
@@ -1204,7 +1218,14 @@ class NanitPipWindow(QWidget):
                     or self._config.nanit_baby_uid != old_baby_uid
                 )
                 if cloud_auth_changed:
+                    sensor_name = (
+                        self._latest_reading.baby_name if self._latest_reading is not None else ""
+                    )
+                    self._detected_baby_name = sensor_name
+                restarted_sleep = False
+                if cloud_auth_changed:
                     self._restart_sleep_polling()
+                    restarted_sleep = True
                 elif (
                     self._config.show_sleep_status != old_show_sleep
                     or self._config.show_activity_indicators != old_show_activity
@@ -1220,18 +1241,8 @@ class NanitPipWindow(QWidget):
                     self._restart_activity_polling()
                 else:
                     self._refresh_activity_badges()
-                if cloud_auth_changed:
-                    sensor_name = (
-                        self._latest_reading.baby_name if self._latest_reading is not None else ""
-                    )
-                    self._detected_baby_name = sensor_name
-                elif (
-                    self._config.show_baby_name
-                    and not self._config.baby_name
-                    and not self._detected_baby_name
-                    and self._sleep_poller_active
-                ):
-                    self._sleep_poller.request_baby_name()
+                if not restarted_sleep:
+                    self._maybe_fetch_cloud_baby_name()
                 self._refresh_baby_name_badge()
         else:
             # Revert live opacity preview if user cancelled

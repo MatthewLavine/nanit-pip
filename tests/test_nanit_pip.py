@@ -37,6 +37,7 @@ from nanit_pip.kwin import (
 )
 from nanit_pip.sensors import (
     ActivityPoller,
+    SensorPoller,
     SensorReading,
     derive_history_events_url,
     derive_history_sensor_url,
@@ -1144,6 +1145,175 @@ class NanitPipTests(unittest.TestCase):
             self.assertEqual(win._canvas._motion_age_text, "")
             self.assertEqual(win._canvas._sound_age_text, "")
             self.assertEqual(win._canvas._baby_name, "")
+
+    def test_baby_name_lookup_edge_cases_and_fallbacks(self) -> None:
+        now_ts = int(time.time())
+        state: dict[str, Any] = {
+            "babies_status": 200,
+            "babies": [
+                {"uid": "b1", "name": "Leo"},
+                {"uid": "b2", "name": "Maya"},
+            ],
+            "events_calls": 0,
+            "babies_calls": 0,
+        }
+
+        class _MultiBabyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.path == "/babies":
+                    state["babies_calls"] += 1
+                    if state["babies_status"] != 200:
+                        self._send_json(state["babies_status"], {"error": "server error"})
+                        return
+                    self._send_json(200, {"babies": state["babies"]})
+                    return
+                if "/events" in self.path:
+                    state["events_calls"] += 1
+                    self._send_json(
+                        200,
+                        {"events": [{"uid": "e1", "key": "FELL_ASLEEP", "time": now_ts - 600}]},
+                    )
+                    return
+                if self.path == "/api/status":
+                    baby = {"uid": "b2", "name": "Nova", "temperature": 0, "humidity": 0}
+                    self._send_json(200, {"babies": [baby]})
+                    return
+                if self.path.startswith("/api/history/sensor/b2"):
+                    self._send_json(
+                        200,
+                        {
+                            "baby_uid": "b2",
+                            "readings": [
+                                {"timestamp": now_ts - 10, "temperature_celsius": 21.5},
+                                {"timestamp": now_ts - 5, "humidity_percent": 49.0},
+                            ],
+                        },
+                    )
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = HTTPServer(("127.0.0.1", 0), _MultiBabyHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        base_url = f"http://127.0.0.1:{port}"
+
+        # 1. Matching pre-configured baby_uid resolves that specific baby's name (not babies[0])
+        poller = SleepPoller(interval_ms=60_000, base_url=base_url)
+        self.addCleanup(poller.stop)
+        names: list[str] = []
+        statuses: list[SleepStatus | None] = []
+        poller.baby_name_resolved.connect(names.append)
+        poller.status_updated.connect(statuses.append)
+
+        poller.configure(
+            access_token="tok", refresh_token="ref", baby_uid="b2", need_baby_name=True
+        )
+        self._wait_until(lambda: len(statuses) == 1)
+        self.assertEqual(names, ["Maya"])
+
+        # 2. Non-matching pre-configured baby_uid does NOT fall back to babies[0]'s name
+        names.clear()
+        statuses.clear()
+        poller.configure(
+            access_token="tok", refresh_token="ref", baby_uid="unknown_uid", need_baby_name=True
+        )
+        self._wait_until(lambda: len(statuses) == 1)
+        self.assertEqual(names, [])
+
+        # 3. Non-200 /babies does NOT stall /events when baby_uid is already known
+        state["babies_status"] = 500
+        statuses.clear()
+        poller.configure(
+            access_token="tok", refresh_token="ref", baby_uid="b2", need_baby_name=True
+        )
+        self._wait_until(lambda: len(statuses) == 1)
+        self.assertTrue(poller._did_babies_lookup)
+
+        # 4. request_baby_name() triggers a fresh /babies lookup on demand
+        state["babies_status"] = 200
+        names.clear()
+        poller.request_baby_name()
+        self._wait_until(lambda: len(names) == 1)
+        self.assertEqual(names, ["Maya"])
+
+        # 5. fetch_baby_name_once() fetches /babies without starting timer or calling /events
+        events_before = state["events_calls"]
+        names.clear()
+        poller.fetch_baby_name_once(access_token="tok", refresh_token="ref", baby_uid="b2")
+        self._wait_until(lambda: len(names) == 1)
+        self.assertEqual(names, ["Maya"])
+        self.assertFalse(poller._timer.isActive())
+        self.assertEqual(state["events_calls"], events_before)
+
+        # 6. SensorPoller preserves baby_name across /api/status -> /api/history/sensor fallback
+        sensor_poller = SensorPoller(interval_ms=60_000)
+        self.addCleanup(sensor_poller.stop)
+        readings: list[SensorReading | None] = []
+        sensor_poller.reading_updated.connect(readings.append)
+        sensor_poller.configure(f"{base_url}/api/status", preferred_uid="b2")
+        self._wait_until(lambda: len(readings) == 1)
+        assert readings[0] is not None
+        self.assertEqual(readings[0].baby_name, "Nova")
+        self.assertAlmostEqual(readings[0].temperature_c or 0.0, 21.5, places=1)
+
+        # 7. One-shot cloud baby-name lookup works when sleep & activity overlays are disabled,
+        #    and open_settings() resets stale detected name before restarting SleepPoller
+        cfg = AppConfig(
+            stream_url="rtmp://192.168.1.50:1935/local/b2",
+            demo_mode=False,
+            show_sensors=False,
+            show_sleep_status=False,
+            show_activity_indicators=False,
+            show_baby_name=True,
+            nanit_access_token="tok_a",
+            nanit_refresh_token="tok_r",
+        )
+        with (
+            mock.patch("nanit_pip.app.QMediaPlayer.setSource"),
+            mock.patch("nanit_pip.app.QMediaPlayer.play"),
+            mock.patch("nanit_pip.app.ActivityPoller.configure"),
+            mock.patch("nanit_pip.app.SleepPoller.configure") as sleep_cfg,
+            mock.patch("nanit_pip.app.SleepPoller.fetch_baby_name_once") as fetch_once,
+        ):
+            win = NanitPipWindow(cfg)
+            self.addCleanup(win.close)
+            self.assertEqual(sleep_cfg.call_count, 0)
+            self.assertEqual(fetch_once.call_count, 1)
+
+            # Re-authenticating via open_settings() clears stale name before computing need_name
+            win._detected_baby_name = "OldBaby"
+            win._config.show_sleep_status = True
+
+            def _apply_new_auth(target_cfg: AppConfig) -> None:
+                target_cfg.nanit_access_token = "tok_new"
+                target_cfg.nanit_refresh_token = "ref_new"
+
+            with (
+                mock.patch("nanit_pip.app.SettingsDialog.exec", return_value=1),
+                mock.patch(
+                    "nanit_pip.app.SettingsDialog.apply_to_config",
+                    side_effect=_apply_new_auth,
+                ),
+            ):
+                win.open_settings()
+
+            self.assertEqual(sleep_cfg.call_count, 1)
+            self.assertTrue(sleep_cfg.call_args.kwargs["need_baby_name"])
 
 
 if __name__ == "__main__":

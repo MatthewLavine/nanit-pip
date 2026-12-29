@@ -586,6 +586,7 @@ class SleepPoller(QObject):
         self._baby_uid = ""
         self._need_baby_name = False
         self._did_babies_lookup = False
+        self._name_only_lookup = False
         self._sleep_log: dict[str, SleepEvent] = {}
         self._did_initial_events_fetch = False
 
@@ -612,6 +613,7 @@ class SleepPoller(QObject):
         self._refresh_token = refresh_token.strip()
         self._baby_uid = clean_uid
         self._need_baby_name = bool(need_baby_name)
+        self._name_only_lookup = False
         if not self._need_baby_name:
             self._did_babies_lookup = False
         self._retried_after_refresh = False
@@ -627,11 +629,31 @@ class SleepPoller(QObject):
         self._poll_once()
 
     def request_baby_name(self) -> None:
-        """Trigger a one-shot /babies lookup if credentials are active."""
+        """Trigger a one-shot /babies lookup while periodic polling is active."""
         if not self._access_token and not self._refresh_token:
             return
         self._need_baby_name = True
         self._did_babies_lookup = False
+        self._poll_once()
+
+    def fetch_baby_name_once(
+        self,
+        *,
+        access_token: str,
+        refresh_token: str,
+        baby_uid: str = "",
+    ) -> None:
+        """Run a one-shot /babies lookup without starting periodic sleep/activity polling."""
+        self.stop()
+        self._access_token = access_token.strip()
+        self._refresh_token = refresh_token.strip()
+        self._baby_uid = baby_uid.strip()
+        self._need_baby_name = True
+        self._did_babies_lookup = False
+        self._name_only_lookup = True
+        self._retried_after_refresh = False
+        if not self._access_token and not self._refresh_token:
+            return
         self._poll_once()
 
     def stop(self) -> None:
@@ -658,6 +680,8 @@ class SleepPoller(QObject):
             return
         if not self._baby_uid or (self._need_baby_name and not self._did_babies_lookup):
             self._start_get("babies", f"{self._base_url}/babies")
+            return
+        if self._name_only_lookup:
             return
         safe_uid = quote(self._baby_uid, safe="")
         if not self._did_initial_events_fetch or not self._sleep_log:
@@ -732,6 +756,10 @@ class SleepPoller(QObject):
                 return
 
             if status != 200 or reply.error() != QNetworkReply.NetworkError.NoError:
+                if kind == "babies" and (self._baby_uid or self._name_only_lookup):
+                    self._did_babies_lookup = True
+                    if not self._name_only_lookup:
+                        self._poll_once()
                 return
 
             self._retried_after_refresh = False
@@ -740,18 +768,19 @@ class SleepPoller(QObject):
                 self._did_babies_lookup = True
                 babies = parse_babies_payload(raw)
                 if babies:
-                    selected_uid, selected_name = babies[0]
                     if self._baby_uid:
+                        selected_name = ""
                         for b_uid, b_name in babies:
                             if b_uid == self._baby_uid:
-                                selected_uid, selected_name = b_uid, b_name
+                                selected_name = b_name
                                 break
                     else:
+                        selected_uid, selected_name = babies[0]
                         self._baby_uid = selected_uid
                         self.baby_uid_resolved.emit(self._baby_uid)
                     if selected_name:
                         self.baby_name_resolved.emit(selected_name)
-                if self._baby_uid:
+                if self._baby_uid and not self._name_only_lookup:
                     self._poll_once()
                 return
 
