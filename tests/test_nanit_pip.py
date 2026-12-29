@@ -28,7 +28,7 @@ from nanit_pip import REPO_URL, __version__, kwin
 from nanit_pip.__main__ import parse_args
 from nanit_pip.about_dialog import AboutDialog
 from nanit_pip.app import NanitPipWindow, _icon_asset_path, load_app_icon
-from nanit_pip.config import AppConfig, CropRect
+from nanit_pip.config import AppConfig, CropRect, credentials_path_for
 from nanit_pip.demo import render_demo_frame
 from nanit_pip.kwin import (
     KWinPositionReceiver,
@@ -108,8 +108,21 @@ class NanitPipTests(unittest.TestCase):
                 window_height=320,
             )
             cfg.save(cfg_path)
+            creds_path = credentials_path_for(cfg_path)
+            self.assertTrue(creds_path.exists())
             if os.name == "posix":
-                self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(creds_path.stat().st_mode), 0o600)
+
+            # config.json never contains credentials; credentials.json holds them
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertNotIn("nanit_access_token", raw_cfg)
+            self.assertNotIn("nanit_refresh_token", raw_cfg)
+            self.assertNotIn("nanit_cloud_email", raw_cfg)
+            raw_creds = json.loads(creds_path.read_text(encoding="utf-8"))
+            self.assertEqual(raw_creds["nanit_access_token"], "tok_access")
+            self.assertEqual(raw_creds["nanit_refresh_token"], "tok_refresh")
+            self.assertEqual(raw_creds["nanit_cloud_email"], "parent@example.com")
+
             loaded = AppConfig.load(cfg_path)
             self.assertEqual(loaded.stream_url, cfg.stream_url)
             self.assertEqual(loaded.api_url, "http://192.168.1.100:8085")
@@ -125,6 +138,39 @@ class NanitPipTests(unittest.TestCase):
             self.assertEqual((loaded.window_x, loaded.window_y), (1420, 84))
             self.assertAlmostEqual(loaded.opacity, 0.75, places=4)
             self.assertFalse(loaded.muted)
+
+            # Clearing tokens removes credentials.json on save
+            loaded.nanit_access_token = ""
+            loaded.nanit_refresh_token = ""
+            loaded.save(cfg_path)
+            self.assertFalse(creds_path.exists())
+
+            # Legacy tokens in config.json are migrated automatically into credentials.json
+            legacy_cfg = Path(td) / "legacy" / "config.json"
+            legacy_cfg.parent.mkdir(parents=True)
+            legacy_cfg.write_text(
+                json.dumps(
+                    {
+                        "stream_url": "rtmp://192.168.1.100:1935/local/baby123",
+                        "nanit_cloud_email": "legacy@example.com",
+                        "nanit_access_token": "leg_acc",
+                        "nanit_refresh_token": "leg_ref",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            migrated = AppConfig.load(legacy_cfg)
+            self.assertEqual(migrated.nanit_access_token, "leg_acc")
+            self.assertEqual(migrated.nanit_refresh_token, "leg_ref")
+            self.assertEqual(migrated.nanit_cloud_email, "legacy@example.com")
+            legacy_creds = credentials_path_for(legacy_cfg)
+            self.assertTrue(legacy_creds.exists())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(legacy_creds.stat().st_mode), 0o600)
+            scrubbed_cfg = json.loads(legacy_cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("nanit_access_token", scrubbed_cfg)
+            self.assertNotIn("nanit_refresh_token", scrubbed_cfg)
+            self.assertNotIn("nanit_cloud_email", scrubbed_cfg)
 
     def test_kwin_js_generation(self) -> None:
         js = _build_kwin_js(
@@ -774,15 +820,25 @@ class NanitPipTests(unittest.TestCase):
         self._wait_until(lambda: len(expired) == 1)
         self.assertIsNone(statuses[-1])
 
-        # 3. NanitLoginDialog UI state checks
+        # 3. NanitLoginDialog UI state and password buffer clearing checks
         login_dlg = NanitLoginDialog(initial_email="parent@example.com")
         self.addCleanup(login_dlg.close)
         self.assertEqual(login_dlg.email_edit.text(), "parent@example.com")
+        login_dlg.password_edit.setText("super-secret")
         login_dlg._on_mfa_required("mfa_tok_123", "Check email")
         self.assertEqual(login_dlg.submit_btn.text(), "Verify Code")
         self.assertFalse(login_dlg.email_edit.isEnabled())
+        login_dlg.mfa_edit.setText("0123")
         login_dlg._on_authenticated("acc", "ref")
         self.assertEqual((login_dlg.access_token, login_dlg.refresh_token), ("acc", "ref"))
+        self.assertEqual(login_dlg.password_edit.text(), "")
+        self.assertEqual(login_dlg.mfa_edit.text(), "")
+
+        cancel_dlg = NanitLoginDialog(initial_email="parent@example.com")
+        self.addCleanup(cancel_dlg.close)
+        cancel_dlg.password_edit.setText("secret-cancelled")
+        cancel_dlg.reject()
+        self.assertEqual(cancel_dlg.password_edit.text(), "")
 
 
 if __name__ == "__main__":

@@ -60,7 +60,7 @@ nanit-pip --demo                                        # test with built-in dem
 nanit-pip --url rtmp://<DOCKER_HOST_IP>:1935/local/<baby_uid>
 ```
 
-The URL and settings are saved to `~/.config/nanit-pip/config.json`. Run `./install.sh --uninstall` to remove.
+The URL and settings are saved to `~/.config/nanit-pip/config.json` (Nanit Cloud tokens are stored separately in `~/.config/nanit-pip/credentials.json` with `0600` permissions). Run `./install.sh --uninstall` to remove.
 
 ## Controls
 

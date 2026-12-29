@@ -130,10 +130,16 @@ class NanitLoginDialog(QDialog):
         self._set_busy(False, hint or "Enter the 2FA verification code sent by Nanit.")
         self.mfa_edit.setFocus()
 
+    def _clear_password(self) -> None:
+        self.password_edit.clear()
+        self.mfa_edit.clear()
+        self._mfa_token = ""
+
     def _on_authenticated(self, access_token: str, refresh_token: str) -> None:
         self.email = self.email_edit.text().strip()
         self.access_token = access_token
         self.refresh_token = refresh_token
+        self._clear_password()
         self.accept()
 
     def _on_auth_failed(self, message: str) -> None:
@@ -141,7 +147,13 @@ class NanitLoginDialog(QDialog):
 
     def reject(self) -> None:
         self._auth_client.cancel()
+        self._clear_password()
         super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._auth_client.cancel()
+        self._clear_password()
+        super().closeEvent(event)
 
 
 class SettingsDialog(QDialog):
