@@ -379,20 +379,19 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual(win._canvas._sensor_text, "68.0°F · 52%")
         win._on_sleep_status(SleepStatus(state=SLEEP_STATE_AWAKE, since_ts=time.time() - 19 * 60))
         self.assertEqual(win._canvas._sleep_text, "Awake 19m")
-        # Fresh motion/sound events trigger subtle border pulse; stale events hide the pill
+        # Fresh motion/sound events trigger subtle border pulse; narrow window renders all pills
         win._on_activity_events(time.time() - 5.0, None)
         self.assertIsNotNone(win._canvas._pulse_color)
         win._on_activity_events(None, time.time() - 3.0)
         self.assertIsNotNone(win._canvas._pulse_color)
-        win._last_motion_ts = time.time() - 400.0
-        win._last_sound_ts = time.time() - 400.0
-        win._refresh_activity_badges()
-        self.assertEqual(win._canvas._motion_age_text, "")
-        self.assertEqual(win._canvas._sound_age_text, "")
-        # Narrow window wraps sleep pill cleanly without errors
         win.resize(210, 210)
         self._app.processEvents()
         self.assertFalse(win._canvas.grab().isNull())
+        # Stale events (>5m) hide the activity pill cleanly
+        win._activity_by_source = {"demo": (time.time() - 400.0, time.time() - 400.0)}
+        win._refresh_activity_badges()
+        self.assertEqual(win._canvas._motion_age_text, "")
+        self.assertEqual(win._canvas._sound_age_text, "")
 
         # Settings dialog live preview signal & apply
         dlg = SettingsDialog(cfg, win)
@@ -957,8 +956,8 @@ class NanitPipTests(unittest.TestCase):
         assert cloud_events is not None
         self.assertEqual(extract_latest_activity(cloud_events), (2000.0, 2040.0))
 
-        # End-to-end ActivityPoller: empty poll emits (None, None), reconfigure aborts cleanly
-        handler_state: dict[str, Any] = {"events": None}
+        # End-to-end ActivityPoller: HTTP error & bad JSON don't wedge; empty poll seeds
+        handler_state: dict[str, Any] = {"mode": "error", "events": None}
 
         class _EventsHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
@@ -966,9 +965,17 @@ class NanitPipTests(unittest.TestCase):
 
             def do_GET(self) -> None:
                 if self.path.startswith("/api/history/events/baby123"):
-                    raw = json.dumps(
-                        {"baby_uid": "baby123", "events": handler_state["events"]}
-                    ).encode("utf-8")
+                    mode = handler_state["mode"]
+                    if mode == "error":
+                        self.send_response(500)
+                        self.end_headers()
+                        return
+                    if mode == "bad_json":
+                        raw = b"not-json"
+                    else:
+                        raw = json.dumps(
+                            {"baby_uid": "baby123", "events": handler_state["events"]}
+                        ).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(raw)))
@@ -989,7 +996,19 @@ class NanitPipTests(unittest.TestCase):
         self.addCleanup(poller.stop)
         received: list[tuple[float | None, float | None]] = []
         poller.activity_updated.connect(lambda m, s: received.append((m, s)))
+
+        # HTTP 500 and malformed JSON do not emit or wedge future polls
         poller.configure(f"http://127.0.0.1:{port}/api/status", "baby123")
+        self._wait_until(lambda: poller._active_reply is None)
+        self.assertEqual(received, [])
+
+        handler_state["mode"] = "bad_json"
+        poller._poll_once()
+        self._wait_until(lambda: poller._active_reply is None)
+        self.assertEqual(received, [])
+
+        handler_state["mode"] = "ok"
+        poller._poll_once()
         self._wait_until(lambda: len(received) == 1)
         self.assertEqual(received[0], (None, None))
 
@@ -1062,17 +1081,16 @@ class NanitPipTests(unittest.TestCase):
             self.assertFalse(win._canvas._pulse_timer.isActive())
 
             # Far-future clock skew (>60s ahead) is rejected; slight skew (+10s) clamps to "now"
-            win._last_motion_ts = None
-            win._last_sound_ts = None
+            win._activity_by_source.clear()
             win._on_local_activity_events(now + 120.0, None)
-            self.assertIsNone(win._last_motion_ts)
+            self.assertEqual(win._latest_activity_timestamps(), (None, None))
             self.assertIsNone(win._canvas._pulse_color)
             win._on_local_activity_events(now + 10.0, None)
             self.assertEqual(win._canvas._motion_age_text, "now")
 
             # Aged-but-visible event (150s < age < 300s) shows badge without pulsing
             win._canvas.clear_activity_pulse()
-            win._last_motion_ts = None
+            win._activity_by_source.clear()
             win._on_cloud_activity_events(now - 200.0, None)
             self.assertEqual(win._canvas._motion_age_text, "3m")
             self.assertIsNone(win._canvas._pulse_color)
@@ -1081,7 +1099,7 @@ class NanitPipTests(unittest.TestCase):
             win._set_show_sleep_status(True)
             self.assertEqual(sleep_cfg.call_count, 1)
 
-            # Toggling activity off clears badges & pulse without restarting SleepPoller
+            # Toggling activity off->on preserves cloud seed & badge while SleepPoller stays active
             win._canvas.trigger_activity_pulse("motion")
             win._set_show_activity_indicators(False)
             self.assertEqual(sleep_cfg.call_count, 1)
@@ -1089,9 +1107,15 @@ class NanitPipTests(unittest.TestCase):
             self.assertEqual(win._canvas._sound_age_text, "")
             self.assertIsNone(win._canvas._pulse_color)
 
-            # Auth expiry clears stale cloud activity badges
             win._set_show_activity_indicators(True)
-            win._on_cloud_activity_events(now - 30.0, None)
+            self.assertEqual(sleep_cfg.call_count, 1)
+            self.assertIn("cloud", win._seeded_activity_sources)
+            self.assertEqual(win._canvas._motion_age_text, "3m")
+            # Next genuine cloud event still pulses because cloud stayed seeded
+            win._on_cloud_activity_events(now - 10.0, None)
+            self.assertIsNotNone(win._canvas._pulse_color)
+
+            # Auth expiry clears stale cloud activity badges
             win._on_nanit_auth_expired("expired")
             self.assertEqual(win._canvas._motion_age_text, "")
             self.assertEqual(win._canvas._sound_age_text, "")

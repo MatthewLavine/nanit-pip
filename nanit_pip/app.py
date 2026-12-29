@@ -269,8 +269,7 @@ class NanitPipWindow(QWidget):
         self._sensor_poller.reading_updated.connect(self._on_sensor_reading)
 
         # Live motion & sound activity poller (nanit-web /api/history/events)
-        self._last_motion_ts: float | None = None
-        self._last_sound_ts: float | None = None
+        self._activity_by_source: dict[str, tuple[float | None, float | None]] = {}
         self._seeded_activity_sources: set[str] = set()
         self._activity_poller = ActivityPoller(self)
         self._activity_poller.activity_updated.connect(self._on_local_activity_events)
@@ -923,6 +922,7 @@ class NanitPipWindow(QWidget):
         self._sleep_poller.stop()
         self._sleep_poller_active = False
         self._seeded_activity_sources.discard("cloud")
+        self._activity_by_source.pop("cloud", None)
         self._latest_sleep_status = None
         if not self._config.show_sleep_status:
             self._canvas.set_sleep_badge("")
@@ -936,8 +936,10 @@ class NanitPipWindow(QWidget):
             return
         if not self._want_cloud_sleep_poller():
             self._canvas.set_sleep_badge("")
+            self._refresh_activity_badges()
             return
         self._canvas.set_sleep_badge("")
+        self._refresh_activity_badges()
         baby_uid = extract_baby_uid(self._config.stream_url) or self._config.nanit_baby_uid
         self._sleep_poller_active = True
         self._sleep_poller.configure(
@@ -985,6 +987,8 @@ class NanitPipWindow(QWidget):
         self._config.nanit_refresh_token = ""
         self._config.save()
         self._sleep_poller_active = False
+        self._seeded_activity_sources.discard("cloud")
+        self._activity_by_source.pop("cloud", None)
         self._latest_sleep_status = None
         self._canvas.set_sleep_badge("")
         self._restart_activity_polling()
@@ -999,23 +1003,35 @@ class NanitPipWindow(QWidget):
         self._refresh_sleep_badge()
         self._refresh_activity_badges()
 
+    def _latest_activity_timestamps(self) -> tuple[float | None, float | None]:
+        latest_motion: float | None = None
+        latest_sound: float | None = None
+        for motion_ts, sound_ts in self._activity_by_source.values():
+            if motion_ts is not None and (latest_motion is None or motion_ts > latest_motion):
+                latest_motion = motion_ts
+            if sound_ts is not None and (latest_sound is None or sound_ts > latest_sound):
+                latest_sound = sound_ts
+        return (latest_motion, latest_sound)
+
     def _restart_activity_polling(self) -> None:
         self._activity_poller.stop()
-        self._last_motion_ts = None
-        self._last_sound_ts = None
-        self._seeded_activity_sources.clear()
+        self._activity_by_source.pop("local", None)
+        self._activity_by_source.pop("demo", None)
+        self._seeded_activity_sources.discard("local")
+        self._seeded_activity_sources.discard("demo")
         self._canvas.clear_activity_pulse()
         if not self._config.show_activity_indicators:
             self._canvas.set_activity_badges("", "")
             return
         if self._config.demo_mode:
             now = time.time()
-            self._last_motion_ts = now - 35.0
-            self._last_sound_ts = now - 135.0
-            self._seeded_activity_sources.update({"local", "cloud"})
+            self._activity_by_source.pop("cloud", None)
+            self._seeded_activity_sources.discard("cloud")
+            self._activity_by_source["demo"] = (now - 35.0, now - 135.0)
+            self._seeded_activity_sources.update({"local", "cloud", "demo"})
             self._refresh_activity_badges()
             return
-        self._canvas.set_activity_badges("", "")
+        self._refresh_activity_badges()
         status_url = derive_status_url(self._config.stream_url, self._config.api_url)
         baby_uid = extract_baby_uid(self._config.stream_url) or self._config.nanit_baby_uid
         if status_url and baby_uid:
@@ -1049,16 +1065,17 @@ class NanitPipWindow(QWidget):
         valid_motion = motion_ts is not None and (motion_ts - now) <= ACTIVITY_MAX_FUTURE_SKEW_SEC
         valid_sound = sound_ts is not None and (sound_ts - now) <= ACTIVITY_MAX_FUTURE_SKEW_SEC
 
-        prev_motion = self._last_motion_ts
-        prev_sound = self._last_sound_ts
+        prev_motion, prev_sound = self._latest_activity_timestamps()
+        src_motion, src_sound = self._activity_by_source.get(source, (None, None))
         if (
             valid_motion
             and motion_ts is not None
-            and (prev_motion is None or motion_ts > prev_motion)
+            and (src_motion is None or motion_ts > src_motion)
         ):
-            self._last_motion_ts = motion_ts
-        if valid_sound and sound_ts is not None and (prev_sound is None or sound_ts > prev_sound):
-            self._last_sound_ts = sound_ts
+            src_motion = motion_ts
+        if valid_sound and sound_ts is not None and (src_sound is None or sound_ts > src_sound):
+            src_sound = sound_ts
+        self._activity_by_source[source] = (src_motion, src_sound)
 
         if was_seeded and self._config.show_activity_indicators:
             sound_is_distinct = (
@@ -1084,14 +1101,15 @@ class NanitPipWindow(QWidget):
             self._canvas.set_activity_badges("", "")
             return
         now = time.time()
+        latest_motion, latest_sound = self._latest_activity_timestamps()
         motion_text = ""
-        if self._last_motion_ts is not None:
-            raw_age = now - self._last_motion_ts
+        if latest_motion is not None:
+            raw_age = now - latest_motion
             if -ACTIVITY_MAX_FUTURE_SKEW_SEC <= raw_age < ACTIVITY_VISIBLE_SEC:
                 motion_text = format_activity_age(max(0.0, raw_age))
         sound_text = ""
-        if self._last_sound_ts is not None:
-            raw_age = now - self._last_sound_ts
+        if latest_sound is not None:
+            raw_age = now - latest_sound
             if -ACTIVITY_MAX_FUTURE_SKEW_SEC <= raw_age < ACTIVITY_VISIBLE_SEC:
                 sound_text = format_activity_age(max(0.0, raw_age))
         self._canvas.set_activity_badges(motion_text, sound_text)

@@ -663,6 +663,10 @@ class VideoCanvas(QWidget):
 
     def _paint_outer_border(self, p: QPainter, w_rect: QRectF) -> None:
         p.setBrush(Qt.BrushStyle.NoBrush)
+        # Subtle crisp outer border so floating window is always legible over dark apps
+        p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+        p.drawRect(w_rect.adjusted(0.5, 0.5, -0.5, -0.5))
+
         if not self._crop_mode and self._pulse_color is not None:
             elapsed = time.monotonic() - self._pulse_started_at
             if 0.0 <= elapsed < self._pulse_duration_sec:
@@ -677,11 +681,6 @@ class VideoCanvas(QWidget):
                 halo.setAlpha(round(55 * strength))
                 p.setPen(QPen(halo, 1.5))
                 p.drawRect(w_rect.adjusted(2.5, 2.5, -2.5, -2.5))
-                return
-
-        # Subtle crisp outer border so floating window is always legible over dark apps
-        p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
-        p.drawRect(w_rect.adjusted(0.5, 0.5, -0.5, -0.5))
 
     # ------------------------------------------------------------------ mouse events
     def mousePressEvent(self, event: QMouseEvent) -> None:

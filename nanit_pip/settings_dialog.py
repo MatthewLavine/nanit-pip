@@ -206,7 +206,9 @@ class SettingsDialog(QDialog):
         self.show_sleep_cb.setChecked(config.show_sleep_status)
         form.addRow("Sleep overlay:", self.show_sleep_cb)
 
-        self.show_activity_cb = QCheckBox("Show subtle motion & sound activity indicators")
+        self.show_activity_cb = QCheckBox(
+            "Show subtle motion & sound indicators (nanit-web / Nanit Cloud)"
+        )
         self.show_activity_cb.setChecked(config.show_activity_indicators)
         form.addRow("Activity:", self.show_activity_cb)
 

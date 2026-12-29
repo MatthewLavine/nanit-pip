@@ -624,6 +624,10 @@ class SleepPoller(QObject):
         if self._active_reply is not None:
             reply = self._active_reply
             self._active_reply = None
+            try:
+                reply.finished.disconnect(self._on_reply_finished)
+            except RuntimeError:
+                pass
             reply.abort()
             reply.deleteLater()
 
@@ -682,14 +686,18 @@ class SleepPoller(QObject):
         self.auth_expired.emit(message)
 
     def _on_reply_finished(self) -> None:
-        reply = self._active_reply
+        sender = self.sender()
+        if not isinstance(sender, QNetworkReply):
+            return
+        if sender is not self._active_reply:
+            sender.deleteLater()
+            return
+        reply = sender
         kind = self._active_kind
         feed_start = self._active_feed_start
         self._active_reply = None
         self._active_kind = ""
         self._active_feed_start = None
-        if reply is None:
-            return
         try:
             status = _http_status(reply)
             raw = bytes(reply.readAll().data())
