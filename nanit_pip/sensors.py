@@ -20,6 +20,7 @@ class SensorReading:
     is_night: bool | None = None
     night_light: bool | None = None
     baby_uid: str = ""
+    baby_name: str = ""
 
     def format_badge(self, unit: str = "F") -> str:
         parts: list[str] = []
@@ -131,12 +132,15 @@ def parse_status_payload(
 
     is_night = selected.get("is_night")
     night_light = selected.get("night_light")
+    raw_name = selected.get("name")
+    baby_name = raw_name.strip() if isinstance(raw_name, str) else ""
     return SensorReading(
         temperature_c=_optional_positive_float(selected.get("temperature")),
         humidity=_optional_positive_float(selected.get("humidity")),
         is_night=is_night if isinstance(is_night, bool) else None,
         night_light=night_light if isinstance(night_light, bool) else None,
         baby_uid=str(selected.get("uid", "")),
+        baby_name=baby_name,
     )
 
 
@@ -276,12 +280,14 @@ class SensorPoller(QObject):
         self._preferred_uid: str | None = None
         self._active_reply: QNetworkReply | None = None
         self._active_is_history = False
+        self._pending_baby_name = ""
         self._consecutive_errors = 0
 
     def configure(self, status_url: str, preferred_uid: str | None = None) -> None:
         self.stop()
         self._status_url = status_url.strip()
         self._preferred_uid = preferred_uid
+        self._pending_baby_name = ""
         self._consecutive_errors = 0
         if self._status_url:
             self._timer.start()
@@ -329,6 +335,8 @@ class SensorPoller(QObject):
             if is_history:
                 reading = parse_history_payload(raw)
                 if reading is not None:
+                    if not reading.baby_name and self._pending_baby_name:
+                        reading.baby_name = self._pending_baby_name
                     self._consecutive_errors = 0
                     self.reading_updated.emit(reading)
                 else:
@@ -336,6 +344,8 @@ class SensorPoller(QObject):
                 return
 
             reading = parse_status_payload(raw, preferred_uid=self._preferred_uid)
+            if reading is not None and reading.baby_name:
+                self._pending_baby_name = reading.baby_name
             if reading is not None and (
                 reading.temperature_c is not None or reading.humidity is not None
             ):

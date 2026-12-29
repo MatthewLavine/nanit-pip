@@ -212,6 +212,15 @@ class SettingsDialog(QDialog):
         self.show_activity_cb.setChecked(config.show_activity_indicators)
         form.addRow("Activity:", self.show_activity_cb)
 
+        name_row = QHBoxLayout()
+        self.show_baby_name_cb = QCheckBox("Show baby name")
+        self.show_baby_name_cb.setChecked(config.show_baby_name)
+        self.baby_name_edit = QLineEdit(config.baby_name)
+        self.baby_name_edit.setPlaceholderText("Auto from Nanit")
+        name_row.addWidget(self.show_baby_name_cb)
+        name_row.addWidget(self.baby_name_edit)
+        form.addRow("Baby name:", name_row)
+
         cloud_row = QHBoxLayout()
         self.nanit_auth_status_label = QLabel("")
         self.nanit_auth_btn = QPushButton("")
@@ -325,6 +334,8 @@ class SettingsDialog(QDialog):
         config.temperature_unit = "C" if self.unit_combo.currentIndex() == 1 else "F"
         config.show_sleep_status = self.show_sleep_cb.isChecked()
         config.show_activity_indicators = self.show_activity_cb.isChecked()
+        config.show_baby_name = self.show_baby_name_cb.isChecked()
+        config.baby_name = self.baby_name_edit.text().strip()
         config.nanit_cloud_email = self._nanit_email
         config.nanit_access_token = self._nanit_access_token
         config.nanit_refresh_token = self._nanit_refresh_token
