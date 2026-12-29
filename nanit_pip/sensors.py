@@ -198,9 +198,8 @@ def parse_history_events_payload(
         if kind == "motion":
             if latest_motion is None or ts > latest_motion:
                 latest_motion = ts
-        elif kind == "sound":
-            if latest_sound is None or ts > latest_sound:
-                latest_sound = ts
+        elif kind == "sound" and (latest_sound is None or ts > latest_sound):
+            latest_sound = ts
     return (latest_motion, latest_sound)
 
 

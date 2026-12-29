@@ -154,9 +154,8 @@ def extract_latest_activity(
         if ev.key == "MOTION":
             if latest_motion is None or ev.timestamp > latest_motion:
                 latest_motion = ev.timestamp
-        elif ev.key == "SOUND":
-            if latest_sound is None or ev.timestamp > latest_sound:
-                latest_sound = ev.timestamp
+        elif ev.key == "SOUND" and (latest_sound is None or ev.timestamp > latest_sound):
+            latest_sound = ev.timestamp
     return (latest_motion, latest_sound)
 
 
