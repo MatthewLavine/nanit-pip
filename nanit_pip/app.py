@@ -10,6 +10,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QAction,
+    QCloseEvent,
     QColor,
     QIcon,
     QKeySequence,
@@ -784,6 +785,7 @@ class NanitPipWindow(QWidget):
         self._reset_player(fast_probe=(self._reconnect_attempt < 2))
         self._stream_started_at = time.monotonic()
         self._last_frame_at = 0.0
+        self._has_received_frame = False
         if reconnecting or self._reconnect_attempt > 0:
             self._canvas.set_status(
                 "Reconnecting to Nanit stream...",
@@ -811,13 +813,14 @@ class NanitPipWindow(QWidget):
     def _schedule_reconnect(self, reason: str) -> None:
         if self._config.demo_mode or not self._config.stream_url:
             return
+        if self._reconnect_timer.isActive():
+            return
         self._reconnect_attempt += 1
         delay_sec = min(10, 2 * self._reconnect_attempt)
         self._canvas.set_status(
             f"{reason} — reconnecting in {delay_sec}s", warning=True, live=False
         )
-        if not self._reconnect_timer.isActive():
-            self._reconnect_timer.start(delay_sec * 1000)
+        self._reconnect_timer.start(delay_sec * 1000)
 
     def _on_demo_tick(self) -> None:
         img = render_demo_frame()
@@ -872,7 +875,7 @@ class NanitPipWindow(QWidget):
         elapsed = now - ref
         if elapsed >= self._config.stale_timeout_sec:
             self._schedule_reconnect("Stream stalled")
-        elif self._has_received_frame and elapsed >= 4.0:
+        elif self._has_received_frame and self._last_frame_at > 0 and elapsed >= 4.0:
             secs = math.floor(elapsed)
             self._canvas.set_status(f"Feed frozen ({secs}s) — waiting...", warning=True, live=False)
 
@@ -1483,12 +1486,14 @@ class NanitPipWindow(QWidget):
             self._act_show_hide.setText("Show PiP Window")
 
     def _show_from_tray(self) -> None:
+        was_visible = self.isVisible()
         self.show()
         self.raise_()
         self.activateWindow()
         if self._tray is not None:
             self._act_show_hide.setText("Hide PiP Window")
-        self.schedule_kwin_sync(restore_position=True)
+        if was_visible:
+            self.schedule_kwin_sync(restore_position=True)
 
     def _quit_app(self) -> None:
         if self._quitting:
@@ -1505,11 +1510,18 @@ class NanitPipWindow(QWidget):
         self._activity_poller.stop()
         self._sleep_poller.stop()
         self._sleep_tick_timer.stop()
+        self._watchdog_timer.stop()
+        self._reconnect_timer.stop()
+        self._hud_hide_timer.stop()
+        self._resize_save_timer.stop()
+        self._aspect_snap_timer.stop()
+        self._pos_query_timer.stop()
         self._canvas.clear_activity_pulse()
         self._player.stop()
         self._demo_timer.stop()
         if self._tray is not None:
             self._tray.hide()
+        self.hide()
         app = QApplication.instance()
         if app is not None:
             app.quit()
@@ -1574,3 +1586,18 @@ class NanitPipWindow(QWidget):
         self._position_huds()
         self._apply_surface_opacity(self._config.opacity)
         self.schedule_kwin_sync(restore_position=True)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._quitting:
+            event.accept()
+            return
+        if self._tray is not None:
+            event.ignore()
+            self._hide_to_tray()
+            return
+        if self._kwin_available and self.isVisible() and not self._canvas.is_crop_mode():
+            event.ignore()
+            self._quit_app()
+            return
+        self._quit_app()
+        event.accept()

@@ -1332,6 +1332,79 @@ class NanitPipTests(unittest.TestCase):
             self.assertEqual(sleep_cfg.call_count, 1)
             self.assertTrue(sleep_cfg.call_args.kwargs["need_baby_name"])
 
+    def test_reconnect_backoff_watchdog_and_window_lifecycle(self) -> None:
+        cfg = AppConfig(
+            stream_url="rtmp://192.168.1.50:1935/local/abc12345",
+            demo_mode=False,
+            show_sensors=False,
+            show_sleep_status=False,
+            show_activity_indicators=False,
+            stale_timeout_sec=10,
+        )
+        with (
+            mock.patch("nanit_pip.app.QMediaPlayer.setSource"),
+            mock.patch("nanit_pip.app.QMediaPlayer.play"),
+        ):
+            win = NanitPipWindow(cfg)
+            self.addCleanup(win.close)
+
+            # 1. Paired error + EndOfMedia does not double-increment backoff or clobber status
+            win._schedule_reconnect("Stream error (timeout)")
+            self.assertEqual(win._reconnect_attempt, 1)
+            self.assertTrue(win._reconnect_timer.isActive())
+            self.assertEqual(
+                win._canvas._status_text,
+                "Stream error (timeout) — reconnecting in 2s",
+            )
+            win._schedule_reconnect("Stream ended")
+            self.assertEqual(win._reconnect_attempt, 1)
+            self.assertEqual(
+                win._canvas._status_text,
+                "Stream error (timeout) — reconnecting in 2s",
+            )
+
+            # 2. Reconnecting after a prior frame resets _has_received_frame so slow reconnect
+            #    does not falsely show "Feed frozen" at 4s
+            win._reconnect_timer.stop()
+            win._has_received_frame = True
+            win._last_frame_at = time.monotonic() - 12.0
+            win._connect_stream(reconnecting=True)
+            self.assertFalse(win._has_received_frame)
+            win._stream_started_at = time.monotonic() - 5.0
+            win._on_watchdog_tick()
+            self.assertEqual(win._canvas._badge_label, "Reconnecting")
+            self.assertNotIn("Feed frozen", win._canvas._status_text)
+
+            # 3. _show_from_tray() triggers schedule_kwin_sync only once (via showEvent)
+            with mock.patch.object(win, "schedule_kwin_sync") as kwin_sync:
+                win.hide()
+                win._show_from_tray()
+                self._app.processEvents()
+                self.assertEqual(kwin_sync.call_count, 1)
+
+            # 4. Closing with a tray hides to tray and updates menu label without quitting
+            fake_tray = mock.MagicMock()
+            fake_action = mock.MagicMock()
+            win._tray = fake_tray
+            win._act_show_hide = fake_action
+            win._kwin_available = False
+            win.close()
+            self.assertFalse(win.isVisible())
+            self.assertFalse(win._quitting)
+            fake_action.setText.assert_called_with("Show PiP Window")
+
+            # 5. Closing without a tray quits cleanly and stops all timers
+            win._tray = None
+            win.show()
+            win._reconnect_timer.start(5000)
+            with mock.patch.object(self._app, "quit") as app_quit:
+                win.close()
+                app_quit.assert_called_once()
+            self.assertTrue(win._quitting)
+            self.assertFalse(win._watchdog_timer.isActive())
+            self.assertFalse(win._reconnect_timer.isActive())
+            self.assertFalse(win._sleep_tick_timer.isActive())
+
 
 if __name__ == "__main__":
     unittest.main()
