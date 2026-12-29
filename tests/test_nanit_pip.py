@@ -1061,7 +1061,37 @@ class NanitPipTests(unittest.TestCase):
             self.assertIsNone(win._canvas._pulse_color)
             self.assertFalse(win._canvas._pulse_timer.isActive())
 
+            # Far-future clock skew (>60s ahead) is rejected; slight skew (+10s) clamps to "now"
+            win._last_motion_ts = None
+            win._last_sound_ts = None
+            win._on_local_activity_events(now + 120.0, None)
+            self.assertIsNone(win._last_motion_ts)
+            self.assertIsNone(win._canvas._pulse_color)
+            win._on_local_activity_events(now + 10.0, None)
+            self.assertEqual(win._canvas._motion_age_text, "now")
+
+            # Aged-but-visible event (150s < age < 300s) shows badge without pulsing
+            win._canvas.clear_activity_pulse()
+            win._last_motion_ts = None
+            win._on_cloud_activity_events(now - 200.0, None)
+            self.assertEqual(win._canvas._motion_age_text, "3m")
+            self.assertIsNone(win._canvas._pulse_color)
+
+            # Toggling sleep status on while poller already runs does not restart SleepPoller
+            win._set_show_sleep_status(True)
+            self.assertEqual(sleep_cfg.call_count, 1)
+
+            # Toggling activity off clears badges & pulse without restarting SleepPoller
+            win._canvas.trigger_activity_pulse("motion")
+            win._set_show_activity_indicators(False)
+            self.assertEqual(sleep_cfg.call_count, 1)
+            self.assertEqual(win._canvas._motion_age_text, "")
+            self.assertEqual(win._canvas._sound_age_text, "")
+            self.assertIsNone(win._canvas._pulse_color)
+
             # Auth expiry clears stale cloud activity badges
+            win._set_show_activity_indicators(True)
+            win._on_cloud_activity_events(now - 30.0, None)
             win._on_nanit_auth_expired("expired")
             self.assertEqual(win._canvas._motion_age_text, "")
             self.assertEqual(win._canvas._sound_age_text, "")

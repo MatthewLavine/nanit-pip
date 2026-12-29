@@ -277,6 +277,7 @@ class NanitPipWindow(QWidget):
 
         # Live asleep/awake timeline poller (Nanit Cloud API)
         self._latest_sleep_status: SleepStatus | None = None
+        self._sleep_poller_active = False
         self._sleep_poller = SleepPoller(self)
         self._sleep_poller.status_updated.connect(self._on_sleep_status)
         self._sleep_poller.activity_updated.connect(self._on_cloud_activity_events)
@@ -911,8 +912,16 @@ class NanitPipWindow(QWidget):
         self._restart_sensor_polling()
 
     # ------------------------------------------------------------------ Sleep timeline
+    def _want_cloud_sleep_poller(self) -> bool:
+        return (
+            not self._config.demo_mode
+            and self._config.has_nanit_cloud_auth()
+            and (self._config.show_sleep_status or self._config.show_activity_indicators)
+        )
+
     def _restart_sleep_polling(self) -> None:
         self._sleep_poller.stop()
+        self._sleep_poller_active = False
         self._seeded_activity_sources.discard("cloud")
         self._latest_sleep_status = None
         if not self._config.show_sleep_status:
@@ -925,17 +934,27 @@ class NanitPipWindow(QWidget):
                 )
                 self._refresh_sleep_badge()
             return
-        want_cloud = self._config.show_sleep_status or self._config.show_activity_indicators
-        if not want_cloud or not self._config.has_nanit_cloud_auth():
+        if not self._want_cloud_sleep_poller():
             self._canvas.set_sleep_badge("")
             return
         self._canvas.set_sleep_badge("")
         baby_uid = extract_baby_uid(self._config.stream_url) or self._config.nanit_baby_uid
+        self._sleep_poller_active = True
         self._sleep_poller.configure(
             access_token=self._config.nanit_access_token,
             refresh_token=self._config.nanit_refresh_token,
             baby_uid=baby_uid,
         )
+
+    def _sync_sleep_poller_state(self) -> None:
+        """Start or stop SleepPoller only when its desired active state changes."""
+        if self._config.demo_mode:
+            self._restart_sleep_polling()
+            return
+        if self._want_cloud_sleep_poller() != self._sleep_poller_active:
+            self._restart_sleep_polling()
+        else:
+            self._refresh_sleep_badge()
 
     def _on_sleep_status(self, status: SleepStatus | None) -> None:
         self._latest_sleep_status = status
@@ -965,6 +984,7 @@ class NanitPipWindow(QWidget):
         self._config.nanit_access_token = ""
         self._config.nanit_refresh_token = ""
         self._config.save()
+        self._sleep_poller_active = False
         self._latest_sleep_status = None
         self._canvas.set_sleep_badge("")
         self._restart_activity_polling()
@@ -972,7 +992,7 @@ class NanitPipWindow(QWidget):
     def _set_show_sleep_status(self, enabled: bool) -> None:
         self._config.show_sleep_status = bool(enabled)
         self._config.save()
-        self._restart_sleep_polling()
+        self._sync_sleep_poller_state()
 
     # ------------------------------------------------------------------ Motion & sound activity
     def _on_overlay_tick(self) -> None:
@@ -1079,7 +1099,7 @@ class NanitPipWindow(QWidget):
     def _set_show_activity_indicators(self, enabled: bool) -> None:
         self._config.show_activity_indicators = bool(enabled)
         self._config.save()
-        self._restart_sleep_polling()
+        self._sync_sleep_poller_state()
         self._restart_activity_polling()
 
     # ------------------------------------------------------------------ Settings & menus
@@ -1119,12 +1139,13 @@ class NanitPipWindow(QWidget):
                     or self._config.nanit_refresh_token != old_refresh
                     or self._config.nanit_baby_uid != old_baby_uid
                 )
-                if (
+                if cloud_auth_changed:
+                    self._restart_sleep_polling()
+                elif (
                     self._config.show_sleep_status != old_show_sleep
                     or self._config.show_activity_indicators != old_show_activity
-                    or cloud_auth_changed
                 ):
-                    self._restart_sleep_polling()
+                    self._sync_sleep_poller_state()
                 else:
                     self._refresh_sleep_badge()
                 if (
