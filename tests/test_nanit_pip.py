@@ -1044,13 +1044,15 @@ class NanitPipTests(unittest.TestCase):
 
             # Distinct fresh motion triggers cyan pulse; sound takes amber priority
             win._on_local_activity_events(now - 5.0, None)
-            assert win._canvas._pulse_color is not None
-            self.assertEqual(win._canvas._pulse_color.getRgb()[:3], (56, 189, 248))
+            mc = win._canvas._pulse_color
+            assert mc is not None
+            self.assertEqual((mc.red(), mc.green(), mc.blue()), (56, 189, 248))
             self.assertFalse(win._canvas.grab().isNull())
 
             win._on_cloud_activity_events(now - 4.0, now - 2.0)
-            assert win._canvas._pulse_color is not None
-            self.assertEqual(win._canvas._pulse_color.getRgb()[:3], (251, 146, 60))
+            sc = win._canvas._pulse_color
+            assert sc is not None
+            self.assertEqual((sc.red(), sc.green(), sc.blue()), (251, 146, 60))
             self.assertFalse(win._canvas.grab().isNull())
 
             # Pulse expires cleanly when duration elapses
