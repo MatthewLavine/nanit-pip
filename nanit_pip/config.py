@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,8 @@ def credentials_path_for(config_path: Path | None = None) -> Path:
 
 
 _CREDENTIAL_FIELDS = frozenset({"nanit_cloud_email", "nanit_access_token", "nanit_refresh_token"})
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
 
 
 def _safe_str(value: Any, default: str = "") -> str:
@@ -37,7 +40,7 @@ def _safe_float(value: Any, default: float) -> float:
         return default
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return parsed if math.isfinite(parsed) else default
 
@@ -55,9 +58,10 @@ def _safe_optional_int(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int):
-        return value
+        return value if _INT32_MIN <= value <= _INT32_MAX else None
     if isinstance(value, float) and math.isfinite(value):
-        return int(value)
+        parsed = int(value)
+        return parsed if _INT32_MIN <= parsed <= _INT32_MAX else None
     return None
 
 
@@ -68,28 +72,35 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
-def _write_private_json(path: Path, data: dict[str, Any]) -> None:
-    """Atomically write JSON with 0600 permissions from creation on POSIX."""
+def _write_atomic_json(path: Path, data: dict[str, Any], *, private: bool = False) -> None:
+    """Atomically write JSON via a unique temp file in the target directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
-    tmp_path = path.with_suffix(".tmp")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
     try:
-        if os.name == "posix":
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
+        try:
+            if os.name == "posix" and private:
                 os.fchmod(fd, 0o600)
-                handle = os.fdopen(fd, "wb")
-            except BaseException:
-                os.close(fd)
-                raise
-            with handle:
-                handle.write(payload)
-        else:
-            tmp_path.write_bytes(payload)
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(payload)
         tmp_path.replace(path)
     except BaseException:
         _unlink_quietly(tmp_path)
         raise
+
+
+def _write_private_json(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write JSON with 0600 permissions from creation on POSIX."""
+    _write_atomic_json(path, data, private=True)
 
 
 @dataclass
@@ -243,13 +254,7 @@ class AppConfig:
 
         all_data = asdict(self)
         cfg_data = {k: v for k, v in all_data.items() if k not in _CREDENTIAL_FIELDS}
-        tmp_path = cfg_path.with_suffix(".tmp")
-        try:
-            tmp_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
-            tmp_path.replace(cfg_path)
-        except BaseException:
-            _unlink_quietly(tmp_path)
-            raise
+        _write_atomic_json(cfg_path, cfg_data)
 
         if self.has_nanit_cloud_auth():
             creds_data = {
