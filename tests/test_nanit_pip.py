@@ -45,7 +45,9 @@ from nanit_pip.sensors import (
 )
 from nanit_pip.settings_dialog import NanitLoginDialog, SettingsDialog
 from nanit_pip.sleep import (
+    ATTENDED_SETTLE_SEC,
     SLEEP_STATE_ASLEEP,
+    SLEEP_STATE_ATTENDED,
     SLEEP_STATE_AWAKE,
     SLEEP_STATE_OUT_OF_BED,
     NanitAuthClient,
@@ -472,6 +474,10 @@ class NanitPipTests(unittest.TestCase):
             SleepStatus(SLEEP_STATE_OUT_OF_BED, 1000.0).format_badge(now_ts=1000.0 + 12 * 60),
             "Out of crib 12m",
         )
+        self.assertEqual(
+            SleepStatus(SLEEP_STATE_ATTENDED, 1000.0).format_badge(now_ts=1000.0 + 9 * 60),
+            "Attended 9m",
+        )
 
         payload = json.dumps(
             {
@@ -510,10 +516,20 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual([e.uid for e in events], ["e1", "e2", "e3"])
         log = update_sleep_log({}, events, now=1_700_001_200.0)
         self.assertEqual(set(log.keys()), {"e1", "e3"})
-        status = sleep_status_from_log(log.values())
-        assert status is not None
-        self.assertEqual(status.state, SLEEP_STATE_ASLEEP)
-        self.assertEqual(status.since_ts, 1_700_000_600.0)
+
+        # Recent caregiver-present VISIT_FELL_ASLEEP (10m old) shows "Attended" until settled
+        provisional = sleep_status_from_log(log.values(), now_ts=1_700_001_200.0)
+        assert provisional is not None
+        self.assertEqual(provisional.state, SLEEP_STATE_ATTENDED)
+        self.assertEqual(provisional.format_badge(now_ts=1_700_001_200.0), "Attended 10m")
+        # Once settle window passes with no newer event, it promotes to "Asleep"
+        settled_now = 1_700_000_600.0 + ATTENDED_SETTLE_SEC + 60.0
+        self.assertEqual(provisional.format_badge(now_ts=settled_now), "Asleep 21m")
+
+        settled = sleep_status_from_log(log.values(), now_ts=settled_now)
+        assert settled is not None
+        self.assertEqual(settled.state, SLEEP_STATE_ASLEEP)
+        self.assertEqual(settled.since_ts, 1_700_000_600.0)
 
         # Withdrawn event missing from a newer range fetch is dropped
         feed_payload = json.dumps(
@@ -532,7 +548,7 @@ class NanitPipTests(unittest.TestCase):
             complete_after=1_700_000_200.0,
         )
         self.assertEqual(set(log2.keys()), {"e1"})
-        status2 = sleep_status_from_log(log2.values())
+        status2 = sleep_status_from_log(log2.values(), now_ts=1_700_001_500.0)
         assert status2 is not None
         self.assertEqual(status2.state, SLEEP_STATE_AWAKE)
         self.assertEqual(status2.since_ts, 1_700_000_000.0)
@@ -545,6 +561,68 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual(babies, [("b1", "Leo")])
         self.assertIsNone(parse_activity_events("not-json"))
         self.assertIsNone(parse_babies_payload("{}"))
+
+    def test_sure_vs_unsure_sleep_event_classification(self) -> None:
+        base = 1_700_000_000.0
+
+        # 1. Brief PUT_TO_SLEEP followed 16m later by REMOVED_ASLEEP never falsely shows Asleep
+        put_events = parse_activity_events(
+            json.dumps({"events": [{"uid": "p1", "key": "PUT_TO_SLEEP", "time": base}]})
+        )
+        assert put_events is not None
+        log = update_sleep_log({}, put_events, now=base + 9 * 60)
+        st = sleep_status_from_log(log.values(), now_ts=base + 9 * 60)
+        assert st is not None
+        self.assertEqual(st.format_badge(now_ts=base + 9 * 60), "Attended 9m")
+
+        removed_payload = json.dumps(
+            {"feed": [{"uid": "r1", "key": "REMOVED_ASLEEP", "time": base + 75}]}
+        )
+        removed_events = parse_activity_events(removed_payload, list_key="feed")
+        assert removed_events is not None
+        log = update_sleep_log(log, removed_events, now=base + 17 * 60, complete_after=base + 60)
+        st_removed = sleep_status_from_log(log.values(), now_ts=base + 17 * 60)
+        assert st_removed is not None
+        self.assertEqual(st_removed.state, SLEEP_STATE_OUT_OF_BED)
+        self.assertEqual(st_removed.format_badge(now_ts=base + 17 * 60), "Out of crib 15m")
+
+        # 2. Autonomous FELL_ASLEEP / WOKE_UP are immediately sure
+        auto_events = parse_activity_events(
+            json.dumps({"events": [{"uid": "a1", "key": "FELL_ASLEEP", "time": base}]})
+        )
+        assert auto_events is not None
+        auto_log = update_sleep_log({}, auto_events, now=base + 3 * 60)
+        st_auto = sleep_status_from_log(auto_log.values(), now_ts=base + 3 * 60)
+        assert st_auto is not None
+        self.assertEqual(st_auto.state, SLEEP_STATE_ASLEEP)
+        self.assertEqual(st_auto.format_badge(now_ts=base + 3 * 60), "Asleep 3m")
+
+        # 3. Plain VISIT during a nap shows Attended briefly, then restores original nap start
+        visit_events = parse_activity_events(
+            json.dumps({"feed": [{"uid": "v1", "key": "VISIT", "time": base + 30 * 60}]}),
+            list_key="feed",
+        )
+        assert visit_events is not None
+        visit_log = update_sleep_log(
+            auto_log, visit_events, now=base + 35 * 60, complete_after=base + 20 * 60
+        )
+        st_visit = sleep_status_from_log(visit_log.values(), now_ts=base + 35 * 60)
+        assert st_visit is not None
+        self.assertEqual(st_visit.format_badge(now_ts=base + 35 * 60), "Attended 5m")
+        # After settle window elapses, timer reverts to original nap start (55m, not 25m)
+        self.assertEqual(st_visit.format_badge(now_ts=base + 55 * 60), "Asleep 55m")
+
+        # 4. Low-confidence event stays Attended rather than claiming certainty
+        low_conf_payload = json.dumps(
+            {"events": [{"uid": "lc1", "key": "FELL_ASLEEP", "time": base, "confidence": 0.5}]}
+        )
+        low_conf = parse_activity_events(low_conf_payload)
+        assert low_conf is not None
+        lc_log = update_sleep_log({}, low_conf, now=base + 40 * 60)
+        st_lc = sleep_status_from_log(lc_log.values(), now_ts=base + 40 * 60)
+        assert st_lc is not None
+        self.assertEqual(st_lc.state, SLEEP_STATE_ATTENDED)
+        self.assertEqual(st_lc.format_badge(now_ts=base + 40 * 60), "Attended 40m")
 
     def _wait_until(self, predicate: Any, timeout_sec: float = 3.0) -> None:
         deadline = time.monotonic() + timeout_sec

@@ -21,8 +21,11 @@ NANIT_USER_AGENT = "Nanit/767 CFNetwork/1498.700.2 Darwin/23.6.0"
 SLEEP_STATE_ASLEEP = "asleep"
 SLEEP_STATE_AWAKE = "awake"
 SLEEP_STATE_OUT_OF_BED = "out_of_bed"
+SLEEP_STATE_ATTENDED = "attended"
 
 SLEEP_LOG_RETENTION_HOURS = 48.0
+ATTENDED_SETTLE_SEC = 20 * 60.0
+MIN_SURE_CONFIDENCE = 0.9
 INITIAL_EVENTS_LIMIT = 100
 FEED_LOOKBACK_SEC = 3600
 
@@ -30,15 +33,28 @@ _EVENT_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
 _MAX_UID_LENGTH = 64
 _MAX_UNIX_SECONDS = 10_000_000_000.0
 
-_SLEEP_STATE_BY_EVENT: dict[str, str] = {
+_SURE_STATE_BY_EVENT: dict[str, str] = {
     "FELL_ASLEEP": SLEEP_STATE_ASLEEP,
-    "PUT_TO_SLEEP": SLEEP_STATE_ASLEEP,
-    "VISIT_FELL_ASLEEP": SLEEP_STATE_ASLEEP,
     "WOKE_UP": SLEEP_STATE_AWAKE,
-    "PUT_IN_BED": SLEEP_STATE_AWAKE,
-    "VISIT_WOKE_UP": SLEEP_STATE_AWAKE,
     "REMOVED": SLEEP_STATE_OUT_OF_BED,
     "REMOVED_ASLEEP": SLEEP_STATE_OUT_OF_BED,
+}
+
+# Caregiver-present transitions are often posted ~3m after crib activity while
+# Nanit's REMOVED classification takes ~15-17m, so treat them as "Attended"
+# until the settle window elapses without a newer event.
+_ATTENDED_STATE_BY_EVENT: dict[str, str] = {
+    "PUT_TO_SLEEP": SLEEP_STATE_ASLEEP,
+    "VISIT_FELL_ASLEEP": SLEEP_STATE_ASLEEP,
+    "PUT_IN_BED": SLEEP_STATE_AWAKE,
+    "VISIT_WOKE_UP": SLEEP_STATE_AWAKE,
+}
+
+_PLAIN_ATTENDED_KEYS = frozenset({"VISIT"})
+
+_SLEEP_STATE_BY_EVENT: dict[str, str] = {
+    **_SURE_STATE_BY_EVENT,
+    **_ATTENDED_STATE_BY_EVENT,
 }
 
 
@@ -50,6 +66,7 @@ class SleepEvent:
     key: str
     detail_key: str
     timestamp: float
+    confidence: float | None = None
 
 
 @dataclass(frozen=True)
@@ -59,24 +76,48 @@ class SleepStatus:
     state: str
     since_ts: float
     event_uid: str = ""
+    settled_state: str | None = None
+    settled_since_ts: float | None = None
+    settle_at_ts: float | None = None
+
+    def effective_state(self, now_ts: float | None = None) -> tuple[str, float]:
+        """Resolve provisional 'attended' status to its settled state once past settle_at_ts."""
+        now = time.time() if now_ts is None else now_ts
+        if (
+            self.state == SLEEP_STATE_ATTENDED
+            and self.settle_at_ts is not None
+            and now >= self.settle_at_ts
+        ):
+            if self.settled_state is not None and self.settled_since_ts is not None:
+                return (self.settled_state, self.settled_since_ts)
+            return ("", 0.0)
+        return (self.state, self.since_ts)
 
     def format_badge(self, now_ts: float | None = None) -> str:
         now = time.time() if now_ts is None else now_ts
-        elapsed = max(0.0, now - self.since_ts)
+        state, since_ts = self.effective_state(now)
+        if not state:
+            return ""
+        elapsed = max(0.0, now - since_ts)
         duration = format_sleep_duration(elapsed)
-        if self.state == SLEEP_STATE_ASLEEP:
+        if state == SLEEP_STATE_ASLEEP:
             return f"Asleep {duration}"
-        if self.state == SLEEP_STATE_AWAKE:
+        if state == SLEEP_STATE_AWAKE:
             return f"Awake {duration}"
-        if self.state == SLEEP_STATE_OUT_OF_BED:
+        if state == SLEEP_STATE_OUT_OF_BED:
             return f"Out of crib {duration}"
+        if state == SLEEP_STATE_ATTENDED:
+            return f"Attended {duration}"
         return ""
 
-    def dot_color(self) -> QColor:
-        if self.state == SLEEP_STATE_ASLEEP:
+    def dot_color(self, now_ts: float | None = None) -> QColor:
+        state, _ = self.effective_state(now_ts)
+        if state == SLEEP_STATE_ASLEEP:
             return QColor(129, 140, 248)
-        if self.state == SLEEP_STATE_AWAKE:
+        if state == SLEEP_STATE_AWAKE:
             return QColor(251, 191, 36)
+        if state == SLEEP_STATE_ATTENDED:
+            return QColor(56, 189, 248)
         return QColor(148, 163, 184)
 
 
@@ -97,6 +138,45 @@ def format_sleep_duration(elapsed_sec: float) -> str:
 def sleep_state_of(event: SleepEvent) -> str | None:
     """Return the sleep state started by this event, or None if it does not change state."""
     return _SLEEP_STATE_BY_EVENT.get(event.detail_key) or _SLEEP_STATE_BY_EVENT.get(event.key)
+
+
+def is_attended_event(event: SleepEvent) -> bool:
+    """Return True for caregiver-present events that start as provisional 'Attended'."""
+    return (
+        event.detail_key in _ATTENDED_STATE_BY_EVENT
+        or event.key in _ATTENDED_STATE_BY_EVENT
+        or event.detail_key in _PLAIN_ATTENDED_KEYS
+        or event.key in _PLAIN_ATTENDED_KEYS
+    )
+
+
+def is_trackable_sleep_event(event: SleepEvent) -> bool:
+    """Return True if an event affects the displayed sleep or attended status."""
+    return sleep_state_of(event) is not None or is_attended_event(event)
+
+
+def is_sure_event(
+    event: SleepEvent,
+    now_ts: float,
+    settle_sec: float = ATTENDED_SETTLE_SEC,
+) -> bool:
+    """Return True when an event's specific sleep classification is considered sure."""
+    if sleep_state_of(event) is None:
+        return False
+    if event.confidence is not None and event.confidence < MIN_SURE_CONFIDENCE:
+        return False
+    if is_attended_event(event):
+        return (now_ts - event.timestamp) >= settle_sec
+    return True
+
+
+def _confidence_value(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0 or val > 1.0:
+        return None
+    return val
 
 
 def _event_key(value: Any) -> str | None:
@@ -151,7 +231,16 @@ def parse_activity_events(
         if key is None or timestamp is None:
             continue
         detail_key = _event_key(row.get("internal_key")) or key
-        events.append(SleepEvent(uid=uid, key=key, detail_key=detail_key, timestamp=timestamp))
+        confidence = _confidence_value(row.get("confidence"))
+        events.append(
+            SleepEvent(
+                uid=uid,
+                key=key,
+                detail_key=detail_key,
+                timestamp=timestamp,
+                confidence=confidence,
+            )
+        )
 
     events.sort(key=_order_event)
     return events
@@ -205,22 +294,79 @@ def update_sleep_log(
             uid: ev for uid, ev in kept.items() if ev.timestamp <= complete_after or uid in uids
         }
     for ev in batch:
-        if sleep_state_of(ev) is not None:
+        if is_trackable_sleep_event(ev):
             kept[ev.uid] = ev
-    newest = max(kept.values(), key=_order_event, default=None)
+    newest_any = max(kept.values(), key=_order_event, default=None)
+    newest_state = max(
+        (ev for ev in kept.values() if sleep_state_of(ev) is not None),
+        key=_order_event,
+        default=None,
+    )
     cutoff = now - retention_hours * 3600.0
-    return {uid: ev for uid, ev in kept.items() if ev.timestamp >= cutoff or ev is newest}
+    return {
+        uid: ev
+        for uid, ev in kept.items()
+        if ev.timestamp >= cutoff or ev is newest_any or ev is newest_state
+    }
 
 
-def sleep_status_from_log(log: Iterable[SleepEvent]) -> SleepStatus | None:
-    """Compute the active SleepStatus from the newest state-changing event."""
-    newest = max(log, key=_order_event, default=None)
-    if newest is None:
+def sleep_status_from_log(
+    log: Iterable[SleepEvent],
+    now_ts: float | None = None,
+    settle_sec: float = ATTENDED_SETTLE_SEC,
+) -> SleepStatus | None:
+    """Compute the active SleepStatus, showing 'Attended' for unsure recent visits."""
+    items = tuple(log)
+    if not items:
         return None
-    state = sleep_state_of(newest)
+    now = time.time() if now_ts is None else now_ts
+
+    newest_any = max(items, key=_order_event)
+    newest_state = max(
+        (ev for ev in items if sleep_state_of(ev) is not None),
+        key=_order_event,
+        default=None,
+    )
+
+    # A plain VISIT newer than the last state change shows "Attended" during the
+    # settle window, then falls back to the underlying state if no REMOVED arrives.
+    if sleep_state_of(newest_any) is None and is_attended_event(newest_any):
+        settle_at = newest_any.timestamp + settle_sec
+        if now < settle_at:
+            settled_state = sleep_state_of(newest_state) if newest_state is not None else None
+            settled_since = newest_state.timestamp if newest_state is not None else None
+            return SleepStatus(
+                state=SLEEP_STATE_ATTENDED,
+                since_ts=newest_any.timestamp,
+                event_uid=newest_any.uid,
+                settled_state=settled_state,
+                settled_since_ts=settled_since,
+                settle_at_ts=settle_at,
+            )
+
+    if newest_state is None:
+        return None
+    state = sleep_state_of(newest_state)
     if state is None:
         return None
-    return SleepStatus(state=state, since_ts=newest.timestamp, event_uid=newest.uid)
+
+    if is_sure_event(newest_state, now, settle_sec=settle_sec):
+        return SleepStatus(
+            state=state,
+            since_ts=newest_state.timestamp,
+            event_uid=newest_state.uid,
+        )
+
+    low_conf = newest_state.confidence is not None and newest_state.confidence < MIN_SURE_CONFIDENCE
+    settle_at = None if low_conf else (newest_state.timestamp + settle_sec)
+    return SleepStatus(
+        state=SLEEP_STATE_ATTENDED,
+        since_ts=newest_state.timestamp,
+        event_uid=newest_state.uid,
+        settled_state=state,
+        settled_since_ts=newest_state.timestamp,
+        settle_at_ts=settle_at,
+    )
 
 
 def _extract_error_message(data: Any) -> str:
@@ -525,15 +671,16 @@ class SleepPoller(QObject):
             events = parse_activity_events(raw, list_key=list_key)
             if events is None:
                 return
+            now = time.time()
             self._sleep_log = update_sleep_log(
                 self._sleep_log,
                 events,
-                now=time.time(),
+                now=now,
                 complete_after=feed_start if kind == "feed" else None,
             )
             if kind == "events":
                 self._did_initial_events_fetch = True
-            self.status_updated.emit(sleep_status_from_log(self._sleep_log.values()))
+            self.status_updated.emit(sleep_status_from_log(self._sleep_log.values(), now_ts=now))
         finally:
             reply.deleteLater()
 
