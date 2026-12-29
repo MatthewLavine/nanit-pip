@@ -358,14 +358,14 @@ def sleep_status_from_log(
         )
 
     low_conf = newest_state.confidence is not None and newest_state.confidence < MIN_SURE_CONFIDENCE
-    settle_at = None if low_conf else (newest_state.timestamp + settle_sec)
+    settle_at_ts: float | None = None if low_conf else (newest_state.timestamp + settle_sec)
     return SleepStatus(
         state=SLEEP_STATE_ATTENDED,
         since_ts=newest_state.timestamp,
         event_uid=newest_state.uid,
         settled_state=state,
         settled_since_ts=newest_state.timestamp,
-        settle_at_ts=settle_at,
+        settle_at_ts=settle_at_ts,
     )
 
 
