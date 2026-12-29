@@ -608,14 +608,12 @@ class SleepPoller(QObject):
         if clean_uid != self._baby_uid:
             self._sleep_log = {}
             self._did_initial_events_fetch = False
-            self._did_babies_lookup = False
         self._access_token = access_token.strip()
         self._refresh_token = refresh_token.strip()
         self._baby_uid = clean_uid
         self._need_baby_name = bool(need_baby_name)
+        self._did_babies_lookup = False
         self._name_only_lookup = False
-        if not self._need_baby_name:
-            self._did_babies_lookup = False
         self._retried_after_refresh = False
 
         if not self._access_token and not self._refresh_token:

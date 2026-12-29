@@ -1185,6 +1185,13 @@ class NanitPipTests(unittest.TestCase):
                         {"events": [{"uid": "e1", "key": "FELL_ASLEEP", "time": now_ts - 600}]},
                     )
                     return
+                if "/feed" in self.path:
+                    state["events_calls"] += 1
+                    self._send_json(
+                        200,
+                        {"feed": [{"uid": "e1", "key": "FELL_ASLEEP", "time": now_ts - 600}]},
+                    )
+                    return
                 if self.path == "/api/status":
                     baby = {"uid": "b2", "name": "Nova", "temperature": 0, "humidity": 0}
                     self._send_json(200, {"babies": [baby]})
@@ -1243,6 +1250,16 @@ class NanitPipTests(unittest.TestCase):
         )
         self._wait_until(lambda: len(statuses) == 1)
         self.assertTrue(poller._did_babies_lookup)
+
+        # 3b. Re-calling configure() with the same baby_uid & need_baby_name=True retries /babies
+        state["babies_status"] = 200
+        names.clear()
+        statuses.clear()
+        poller.configure(
+            access_token="tok2", refresh_token="ref2", baby_uid="b2", need_baby_name=True
+        )
+        self._wait_until(lambda: len(names) == 1 and len(statuses) == 1)
+        self.assertEqual(names, ["Maya"])
 
         # 4. request_baby_name() triggers a fresh /babies lookup on demand
         state["babies_status"] = 200
