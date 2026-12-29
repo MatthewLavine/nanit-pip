@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -80,11 +81,21 @@ def derive_status_url(stream_url: str, api_url_override: str = "") -> str:
     return ""
 
 
+_MAX_UNIX_SECONDS = 10_000_000_000.0
+
+
 def _optional_positive_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     val = float(value)
-    return val if val > 0 else None
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def _optional_unix_seconds(value: Any) -> float | None:
+    val = _optional_positive_float(value)
+    if val is None or val >= _MAX_UNIX_SECONDS:
+        return None
+    return val
 
 
 def parse_status_payload(
@@ -151,8 +162,9 @@ def derive_history_sensor_url(
     if not api_root or not uid:
         return ""
     now = int(time.time()) if now_ts is None else int(now_ts)
+    safe_uid = quote(uid, safe="")
     # Keep window <= 6 hours so nanit-web returns raw un-averaged readings.
-    return f"{api_root}/history/sensor/{uid}?start={now - 21600}&end={now + 300}&limit=200"
+    return f"{api_root}/history/sensor/{safe_uid}?start={now - 21600}&end={now + 300}&limit=200"
 
 
 def derive_history_events_url(
@@ -167,7 +179,9 @@ def derive_history_events_url(
     if not api_root or not uid:
         return ""
     now = int(time.time()) if now_ts is None else int(now_ts)
-    return f"{api_root}/history/events/{uid}?start={now - lookback_sec}&end={now + 60}&limit=50"
+    safe_uid = quote(uid, safe="")
+    start = now - lookback_sec
+    return f"{api_root}/history/events/{safe_uid}?start={start}&end={now + 60}&limit=50"
 
 
 def parse_history_events_payload(
@@ -180,9 +194,11 @@ def parse_history_events_payload(
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None
 
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or "events" not in data:
         return None
     events = data.get("events")
+    if events is None:
+        return (None, None)
     if not isinstance(events, list):
         return None
 
@@ -191,7 +207,7 @@ def parse_history_events_payload(
     for entry in events:
         if not isinstance(entry, dict):
             continue
-        ts = _optional_positive_float(entry.get("timestamp"))
+        ts = _optional_unix_seconds(entry.get("timestamp"))
         if ts is None:
             continue
         kind = str(entry.get("event_type", "")).strip().lower()
@@ -369,6 +385,10 @@ class ActivityPoller(QObject):
         if self._active_reply is not None:
             reply = self._active_reply
             self._active_reply = None
+            try:
+                reply.finished.disconnect(self._on_reply_finished)
+            except RuntimeError:
+                pass
             reply.abort()
             reply.deleteLater()
 
@@ -385,18 +405,20 @@ class ActivityPoller(QObject):
         reply.finished.connect(self._on_reply_finished)
 
     def _on_reply_finished(self) -> None:
-        reply = self._active_reply
-        self._active_reply = None
-        if reply is None:
+        sender = self.sender()
+        if not isinstance(sender, QNetworkReply):
             return
+        if sender is not self._active_reply:
+            sender.deleteLater()
+            return
+        self._active_reply = None
         try:
-            if reply.error() != QNetworkReply.NetworkError.NoError:
+            if sender.error() != QNetworkReply.NetworkError.NoError:
                 return
-            raw = bytes(reply.readAll().data())
+            raw = bytes(sender.readAll().data())
             parsed = parse_history_events_payload(raw)
             if parsed is not None:
                 motion_ts, sound_ts = parsed
-                if motion_ts is not None or sound_ts is not None:
-                    self.activity_updated.emit(motion_ts, sound_ts)
+                self.activity_updated.emit(motion_ts, sound_ts)
         finally:
-            reply.deleteLater()
+            sender.deleteLater()

@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 from PySide6.QtCore import QByteArray, QObject, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor
@@ -637,15 +638,16 @@ class SleepPoller(QObject):
         if not self._baby_uid:
             self._start_get("babies", f"{self._base_url}/babies")
             return
+        safe_uid = quote(self._baby_uid, safe="")
         if not self._did_initial_events_fetch or not self._sleep_log:
-            url = f"{self._base_url}/babies/{self._baby_uid}/events?limit={INITIAL_EVENTS_LIMIT}"
+            url = f"{self._base_url}/babies/{safe_uid}/events?limit={INITIAL_EVENTS_LIMIT}"
             self._start_get("events", url)
             return
 
         now = int(time.time())
         start_ts = now - FEED_LOOKBACK_SEC
         end_ts = now + 60
-        url = f"{self._base_url}/babies/{self._baby_uid}/feed?start={start_ts}&end={end_ts}"
+        url = f"{self._base_url}/babies/{safe_uid}/feed?start={start_ts}&end={end_ts}"
         self._start_get("feed", url, feed_start=float(start_ts))
 
     def _start_get(self, kind: str, url: str, *, feed_start: float | None = None) -> None:
@@ -732,8 +734,7 @@ class SleepPoller(QObject):
                 self._did_initial_events_fetch = True
             self.status_updated.emit(sleep_status_from_log(self._sleep_log.values(), now_ts=now))
             motion_ts, sound_ts = extract_latest_activity(events)
-            if motion_ts is not None or sound_ts is not None:
-                self.activity_updated.emit(motion_ts, sound_ts)
+            self.activity_updated.emit(motion_ts, sound_ts)
         finally:
             reply.deleteLater()
 
