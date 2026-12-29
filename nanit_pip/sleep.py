@@ -488,6 +488,10 @@ class NanitAuthClient(QObject):
         if self._active_reply is not None:
             reply = self._active_reply
             self._active_reply = None
+            try:
+                reply.finished.disconnect(self._on_reply_finished)
+            except RuntimeError:
+                pass
             reply.abort()
             reply.deleteLater()
 
@@ -513,10 +517,14 @@ class NanitAuthClient(QObject):
         reply.finished.connect(self._on_reply_finished)
 
     def _on_reply_finished(self) -> None:
-        reply = self._active_reply
-        self._active_reply = None
-        if reply is None:
+        sender = self.sender()
+        if not isinstance(sender, QNetworkReply):
             return
+        if sender is not self._active_reply:
+            sender.deleteLater()
+            return
+        reply = sender
+        self._active_reply = None
         try:
             status = _http_status(reply)
             raw = bytes(reply.readAll().data())
@@ -668,9 +676,11 @@ class SleepPoller(QObject):
             reply.abort()
             reply.deleteLater()
 
-    def _poll_once(self) -> None:
+    def _poll_once(self, *, after_refresh: bool = False) -> None:
         if self._active_reply is not None:
             return
+        if not after_refresh:
+            self._retried_after_refresh = False
         if not self._access_token and not self._refresh_token:
             return
         if not self._access_token:
@@ -742,7 +752,11 @@ class SleepPoller(QObject):
             raw = bytes(reply.readAll().data())
 
             if kind == "refresh":
-                self._handle_refresh_response(status, raw)
+                self._handle_refresh_response(
+                    status,
+                    raw,
+                    network_error=reply.error() != QNetworkReply.NetworkError.NoError,
+                )
                 return
 
             if status == 401:
@@ -754,6 +768,7 @@ class SleepPoller(QObject):
                 return
 
             if status != 200 or reply.error() != QNetworkReply.NetworkError.NoError:
+                self._retried_after_refresh = False
                 if kind == "babies" and (self._baby_uid or self._name_only_lookup):
                     self._did_babies_lookup = True
                     if not self._name_only_lookup:
@@ -801,19 +816,30 @@ class SleepPoller(QObject):
         finally:
             reply.deleteLater()
 
-    def _handle_refresh_response(self, status: int, raw: bytes) -> None:
+    def _handle_refresh_response(
+        self,
+        status: int,
+        raw: bytes,
+        *,
+        network_error: bool = False,
+    ) -> None:
         if status in (401, 404):
             self._handle_auth_expired("Nanit session expired — sign in again in Settings.")
             return
-        if status not in (200, 201):
+        if status not in (200, 201) or network_error:
+            self._retried_after_refresh = False
             return
         data = _parse_json_dict(raw)
         if data is None:
+            self._retried_after_refresh = False
             return
         access = data.get("access_token")
         refresh = data.get("refresh_token")
         if isinstance(access, str) and access and isinstance(refresh, str) and refresh:
             self._access_token = access
             self._refresh_token = refresh
+            self._retried_after_refresh = True
             self.tokens_updated.emit(access, refresh)
-            self._poll_once()
+            self._poll_once(after_refresh=True)
+        else:
+            self._retried_after_refresh = False
