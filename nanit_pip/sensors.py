@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -80,11 +81,21 @@ def derive_status_url(stream_url: str, api_url_override: str = "") -> str:
     return ""
 
 
+_MAX_UNIX_SECONDS = 10_000_000_000.0
+
+
 def _optional_positive_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     val = float(value)
-    return val if val > 0 else None
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def _optional_unix_seconds(value: Any) -> float | None:
+    val = _optional_positive_float(value)
+    if val is None or val >= _MAX_UNIX_SECONDS:
+        return None
+    return val
 
 
 def parse_status_payload(
@@ -129,25 +140,83 @@ def parse_status_payload(
     )
 
 
+def _api_root_from_status_url(status_url: str) -> str:
+    base = status_url.strip().rstrip("/")
+    if not base:
+        return ""
+    if base.endswith("/api/status"):
+        return base[: -len("/status")]
+    if base.endswith("/api"):
+        return base
+    return f"{base}/api"
+
+
 def derive_history_sensor_url(
     status_url: str,
     baby_uid: str,
     now_ts: int | None = None,
 ) -> str:
     """Derive the nanit-web /api/history/sensor/<uid> fallback URL from /api/status."""
-    base = status_url.strip().rstrip("/")
+    api_root = _api_root_from_status_url(status_url)
     uid = baby_uid.strip()
-    if not base or not uid:
+    if not api_root or not uid:
         return ""
-    if base.endswith("/api/status"):
-        api_root = base[: -len("/status")]
-    elif base.endswith("/api"):
-        api_root = base
-    else:
-        api_root = f"{base}/api"
     now = int(time.time()) if now_ts is None else int(now_ts)
+    safe_uid = quote(uid, safe="")
     # Keep window <= 6 hours so nanit-web returns raw un-averaged readings.
-    return f"{api_root}/history/sensor/{uid}?start={now - 21600}&end={now + 300}&limit=200"
+    return f"{api_root}/history/sensor/{safe_uid}?start={now - 21600}&end={now + 300}&limit=200"
+
+
+def derive_history_events_url(
+    status_url: str,
+    baby_uid: str,
+    now_ts: int | None = None,
+    lookback_sec: int = 600,
+) -> str:
+    """Derive the nanit-web /api/history/events/<uid> URL for recent motion/sound events."""
+    api_root = _api_root_from_status_url(status_url)
+    uid = baby_uid.strip()
+    if not api_root or not uid:
+        return ""
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    safe_uid = quote(uid, safe="")
+    start = now - lookback_sec
+    return f"{api_root}/history/events/{safe_uid}?start={start}&end={now + 60}&limit=50"
+
+
+def parse_history_events_payload(
+    payload: bytes | str,
+) -> tuple[float | None, float | None] | None:
+    """Parse nanit-web's GET /api/history/events/<uid> response into (motion_ts, sound_ts)."""
+    try:
+        text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+        data = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(data, dict) or "events" not in data:
+        return None
+    events = data.get("events")
+    if events is None:
+        return (None, None)
+    if not isinstance(events, list):
+        return None
+
+    latest_motion: float | None = None
+    latest_sound: float | None = None
+    for entry in events:
+        if not isinstance(entry, dict):
+            continue
+        ts = _optional_unix_seconds(entry.get("timestamp"))
+        if ts is None:
+            continue
+        kind = str(entry.get("event_type", "")).strip().lower()
+        if kind == "motion":
+            if latest_motion is None or ts > latest_motion:
+                latest_motion = ts
+        elif kind == "sound" and (latest_sound is None or ts > latest_sound):
+            latest_sound = ts
+    return (latest_motion, latest_sound)
 
 
 def parse_history_payload(payload: bytes | str) -> SensorReading | None:
@@ -285,3 +354,71 @@ class SensorPoller(QObject):
             self._record_error()
         finally:
             reply.deleteLater()
+
+
+class ActivityPoller(QObject):
+    """Periodically polls nanit-web's /api/history/events/<uid> for motion & sound events."""
+
+    activity_updated = Signal(object, object)  # (last_motion_ts | None, last_sound_ts | None)
+
+    def __init__(self, parent: QObject | None = None, interval_ms: int = 15000) -> None:
+        super().__init__(parent)
+        self._nam = QNetworkAccessManager(self)
+        self._timer = QTimer(self)
+        self._timer.setInterval(interval_ms)
+        self._timer.timeout.connect(self._poll_once)
+
+        self._status_url = ""
+        self._baby_uid = ""
+        self._active_reply: QNetworkReply | None = None
+
+    def configure(self, status_url: str, baby_uid: str) -> None:
+        self.stop()
+        self._status_url = status_url.strip()
+        self._baby_uid = baby_uid.strip()
+        if self._status_url and self._baby_uid:
+            self._timer.start()
+            self._poll_once()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        if self._active_reply is not None:
+            reply = self._active_reply
+            self._active_reply = None
+            try:
+                reply.finished.disconnect(self._on_reply_finished)
+            except RuntimeError:
+                pass
+            reply.abort()
+            reply.deleteLater()
+
+    def _poll_once(self) -> None:
+        if not self._status_url or not self._baby_uid or self._active_reply is not None:
+            return
+        url = derive_history_events_url(self._status_url, self._baby_uid)
+        if not url:
+            return
+        req = QNetworkRequest(QUrl(url))
+        req.setTransferTimeout(5000)
+        reply = self._nam.get(req)
+        self._active_reply = reply
+        reply.finished.connect(self._on_reply_finished)
+
+    def _on_reply_finished(self) -> None:
+        sender = self.sender()
+        if not isinstance(sender, QNetworkReply):
+            return
+        if sender is not self._active_reply:
+            sender.deleteLater()
+            return
+        self._active_reply = None
+        try:
+            if sender.error() != QNetworkReply.NetworkError.NoError:
+                return
+            raw = bytes(sender.readAll().data())
+            parsed = parse_history_events_payload(raw)
+            if parsed is not None:
+                motion_ts, sound_ts = parsed
+                self.activity_updated.emit(motion_ts, sound_ts)
+        finally:
+            sender.deleteLater()

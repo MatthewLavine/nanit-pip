@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 from PySide6.QtCore import QByteArray, QObject, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor
@@ -134,6 +135,29 @@ def format_sleep_duration(elapsed_sec: float) -> str:
     if rem == 0:
         return f"{hours}h"
     return f"{hours}h {rem}m"
+
+
+def format_activity_age(elapsed_sec: float) -> str:
+    """Format recent motion/sound age compactly (e.g. 'now', '1m', '4m')."""
+    secs = max(0.0, float(elapsed_sec))
+    if secs < 60.0:
+        return "now"
+    return f"{int(secs // 60.0)}m"
+
+
+def extract_latest_activity(
+    events: Iterable[SleepEvent],
+) -> tuple[float | None, float | None]:
+    """Extract the newest (motion_ts, sound_ts) from parsed Nanit timeline events."""
+    latest_motion: float | None = None
+    latest_sound: float | None = None
+    for ev in events:
+        if ev.key == "MOTION":
+            if latest_motion is None or ev.timestamp > latest_motion:
+                latest_motion = ev.timestamp
+        elif ev.key == "SOUND" and (latest_sound is None or ev.timestamp > latest_sound):
+            latest_sound = ev.timestamp
+    return (latest_motion, latest_sound)
 
 
 def sleep_state_of(event: SleepEvent) -> str | None:
@@ -538,6 +562,7 @@ class SleepPoller(QObject):
     """Periodically polls Nanit's cloud activity timeline for asleep/awake status."""
 
     status_updated = Signal(object)  # SleepStatus | None
+    activity_updated = Signal(object, object)  # (last_motion_ts | None, last_sound_ts | None)
     tokens_updated = Signal(str, str)  # (access_token, refresh_token)
     baby_uid_resolved = Signal(str)
     auth_expired = Signal(str)
@@ -599,6 +624,10 @@ class SleepPoller(QObject):
         if self._active_reply is not None:
             reply = self._active_reply
             self._active_reply = None
+            try:
+                reply.finished.disconnect(self._on_reply_finished)
+            except RuntimeError:
+                pass
             reply.abort()
             reply.deleteLater()
 
@@ -613,15 +642,16 @@ class SleepPoller(QObject):
         if not self._baby_uid:
             self._start_get("babies", f"{self._base_url}/babies")
             return
+        safe_uid = quote(self._baby_uid, safe="")
         if not self._did_initial_events_fetch or not self._sleep_log:
-            url = f"{self._base_url}/babies/{self._baby_uid}/events?limit={INITIAL_EVENTS_LIMIT}"
+            url = f"{self._base_url}/babies/{safe_uid}/events?limit={INITIAL_EVENTS_LIMIT}"
             self._start_get("events", url)
             return
 
         now = int(time.time())
         start_ts = now - FEED_LOOKBACK_SEC
         end_ts = now + 60
-        url = f"{self._base_url}/babies/{self._baby_uid}/feed?start={start_ts}&end={end_ts}"
+        url = f"{self._base_url}/babies/{safe_uid}/feed?start={start_ts}&end={end_ts}"
         self._start_get("feed", url, feed_start=float(start_ts))
 
     def _start_get(self, kind: str, url: str, *, feed_start: float | None = None) -> None:
@@ -656,14 +686,18 @@ class SleepPoller(QObject):
         self.auth_expired.emit(message)
 
     def _on_reply_finished(self) -> None:
-        reply = self._active_reply
+        sender = self.sender()
+        if not isinstance(sender, QNetworkReply):
+            return
+        if sender is not self._active_reply:
+            sender.deleteLater()
+            return
+        reply = sender
         kind = self._active_kind
         feed_start = self._active_feed_start
         self._active_reply = None
         self._active_kind = ""
         self._active_feed_start = None
-        if reply is None:
-            return
         try:
             status = _http_status(reply)
             raw = bytes(reply.readAll().data())
@@ -707,6 +741,8 @@ class SleepPoller(QObject):
             if kind == "events":
                 self._did_initial_events_fetch = True
             self.status_updated.emit(sleep_status_from_log(self._sleep_log.values(), now_ts=now))
+            motion_ts, sound_ts = extract_latest_activity(events)
+            self.activity_updated.emit(motion_ts, sound_ts)
         finally:
             reply.deleteLater()
 

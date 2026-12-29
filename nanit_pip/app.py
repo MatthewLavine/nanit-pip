@@ -51,14 +51,20 @@ from .kwin import (
     set_blur_behind,
 )
 from .sensors import (
+    ActivityPoller,
     SensorPoller,
     SensorReading,
     derive_status_url,
     extract_baby_uid,
 )
 from .settings_dialog import SettingsDialog
-from .sleep import SLEEP_STATE_ASLEEP, SleepPoller, SleepStatus
+from .sleep import SLEEP_STATE_ASLEEP, SleepPoller, SleepStatus, format_activity_age
 from .video_canvas import VideoCanvas
+
+ACTIVITY_VISIBLE_SEC = 5 * 60.0
+ACTIVITY_PULSE_MAX_AGE_SEC = 150.0
+ACTIVITY_DEDUPE_SEC = 5.0
+ACTIVITY_MAX_FUTURE_SKEW_SEC = 60.0
 
 HUD_STYLE = """
 QFrame#HudBar {
@@ -262,17 +268,25 @@ class NanitPipWindow(QWidget):
         self._sensor_poller = SensorPoller(self)
         self._sensor_poller.reading_updated.connect(self._on_sensor_reading)
 
+        # Live motion & sound activity poller (nanit-web /api/history/events)
+        self._activity_by_source: dict[str, tuple[float | None, float | None]] = {}
+        self._seeded_activity_sources: set[str] = set()
+        self._activity_poller = ActivityPoller(self)
+        self._activity_poller.activity_updated.connect(self._on_local_activity_events)
+
         # Live asleep/awake timeline poller (Nanit Cloud API)
         self._latest_sleep_status: SleepStatus | None = None
+        self._sleep_poller_active = False
         self._sleep_poller = SleepPoller(self)
         self._sleep_poller.status_updated.connect(self._on_sleep_status)
+        self._sleep_poller.activity_updated.connect(self._on_cloud_activity_events)
         self._sleep_poller.tokens_updated.connect(self._on_nanit_tokens_updated)
         self._sleep_poller.baby_uid_resolved.connect(self._on_nanit_baby_uid_resolved)
         self._sleep_poller.auth_expired.connect(self._on_nanit_auth_expired)
 
         self._sleep_tick_timer = QTimer(self)
         self._sleep_tick_timer.setInterval(15_000)
-        self._sleep_tick_timer.timeout.connect(self._refresh_sleep_badge)
+        self._sleep_tick_timer.timeout.connect(self._on_overlay_tick)
         self._sleep_tick_timer.start()
 
         # System tray icon
@@ -734,6 +748,7 @@ class NanitPipWindow(QWidget):
 
         self._restart_sensor_polling()
         self._restart_sleep_polling()
+        self._restart_activity_polling()
 
         if self._config.demo_mode:
             self._reset_player()
@@ -896,29 +911,52 @@ class NanitPipWindow(QWidget):
         self._restart_sensor_polling()
 
     # ------------------------------------------------------------------ Sleep timeline
+    def _want_cloud_sleep_poller(self) -> bool:
+        return (
+            not self._config.demo_mode
+            and self._config.has_nanit_cloud_auth()
+            and (self._config.show_sleep_status or self._config.show_activity_indicators)
+        )
+
     def _restart_sleep_polling(self) -> None:
         self._sleep_poller.stop()
+        self._sleep_poller_active = False
+        self._seeded_activity_sources.discard("cloud")
+        self._activity_by_source.pop("cloud", None)
         self._latest_sleep_status = None
         if not self._config.show_sleep_status:
             self._canvas.set_sleep_badge("")
-            return
         if self._config.demo_mode:
-            self._latest_sleep_status = SleepStatus(
-                state=SLEEP_STATE_ASLEEP,
-                since_ts=time.time() - 42 * 60,
-            )
-            self._refresh_sleep_badge()
+            if self._config.show_sleep_status:
+                self._latest_sleep_status = SleepStatus(
+                    state=SLEEP_STATE_ASLEEP,
+                    since_ts=time.time() - 42 * 60,
+                )
+                self._refresh_sleep_badge()
             return
-        if not self._config.has_nanit_cloud_auth():
+        if not self._want_cloud_sleep_poller():
             self._canvas.set_sleep_badge("")
+            self._refresh_activity_badges()
             return
         self._canvas.set_sleep_badge("")
+        self._refresh_activity_badges()
         baby_uid = extract_baby_uid(self._config.stream_url) or self._config.nanit_baby_uid
+        self._sleep_poller_active = True
         self._sleep_poller.configure(
             access_token=self._config.nanit_access_token,
             refresh_token=self._config.nanit_refresh_token,
             baby_uid=baby_uid,
         )
+
+    def _sync_sleep_poller_state(self) -> None:
+        """Start or stop SleepPoller only when its desired active state changes."""
+        if self._config.demo_mode:
+            self._restart_sleep_polling()
+            return
+        if self._want_cloud_sleep_poller() != self._sleep_poller_active:
+            self._restart_sleep_polling()
+        else:
+            self._refresh_sleep_badge()
 
     def _on_sleep_status(self, status: SleepStatus | None) -> None:
         self._latest_sleep_status = status
@@ -942,18 +980,145 @@ class NanitPipWindow(QWidget):
         if baby_uid and self._config.nanit_baby_uid != baby_uid:
             self._config.nanit_baby_uid = baby_uid
             self._config.save()
+            self._restart_activity_polling()
 
     def _on_nanit_auth_expired(self, _reason: str) -> None:
         self._config.nanit_access_token = ""
         self._config.nanit_refresh_token = ""
         self._config.save()
+        self._sleep_poller_active = False
+        self._seeded_activity_sources.discard("cloud")
+        self._activity_by_source.pop("cloud", None)
         self._latest_sleep_status = None
         self._canvas.set_sleep_badge("")
+        self._restart_activity_polling()
 
     def _set_show_sleep_status(self, enabled: bool) -> None:
         self._config.show_sleep_status = bool(enabled)
         self._config.save()
-        self._restart_sleep_polling()
+        self._sync_sleep_poller_state()
+
+    # ------------------------------------------------------------------ Motion & sound activity
+    def _on_overlay_tick(self) -> None:
+        self._refresh_sleep_badge()
+        self._refresh_activity_badges()
+
+    def _latest_activity_timestamps(self) -> tuple[float | None, float | None]:
+        latest_motion: float | None = None
+        latest_sound: float | None = None
+        for motion_ts, sound_ts in self._activity_by_source.values():
+            if motion_ts is not None and (latest_motion is None or motion_ts > latest_motion):
+                latest_motion = motion_ts
+            if sound_ts is not None and (latest_sound is None or sound_ts > latest_sound):
+                latest_sound = sound_ts
+        return (latest_motion, latest_sound)
+
+    def _restart_activity_polling(self) -> None:
+        self._activity_poller.stop()
+        self._activity_by_source.pop("local", None)
+        self._activity_by_source.pop("demo", None)
+        self._seeded_activity_sources.discard("local")
+        self._seeded_activity_sources.discard("demo")
+        self._canvas.clear_activity_pulse()
+        if not self._config.show_activity_indicators:
+            self._canvas.set_activity_badges("", "")
+            return
+        if self._config.demo_mode:
+            now = time.time()
+            self._activity_by_source.pop("cloud", None)
+            self._seeded_activity_sources.discard("cloud")
+            self._activity_by_source["demo"] = (now - 35.0, now - 135.0)
+            self._seeded_activity_sources.update({"local", "cloud", "demo"})
+            self._refresh_activity_badges()
+            return
+        self._refresh_activity_badges()
+        status_url = derive_status_url(self._config.stream_url, self._config.api_url)
+        baby_uid = extract_baby_uid(self._config.stream_url) or self._config.nanit_baby_uid
+        if status_url and baby_uid:
+            self._activity_poller.configure(status_url, baby_uid)
+
+    def _on_local_activity_events(
+        self,
+        motion_ts: float | None,
+        sound_ts: float | None,
+    ) -> None:
+        self._on_activity_events(motion_ts, sound_ts, source="local")
+
+    def _on_cloud_activity_events(
+        self,
+        motion_ts: float | None,
+        sound_ts: float | None,
+    ) -> None:
+        self._on_activity_events(motion_ts, sound_ts, source="cloud")
+
+    def _on_activity_events(
+        self,
+        motion_ts: float | None,
+        sound_ts: float | None,
+        *,
+        source: str = "local",
+    ) -> None:
+        now = time.time()
+        was_seeded = source in self._seeded_activity_sources
+        self._seeded_activity_sources.add(source)
+
+        valid_motion = motion_ts is not None and (motion_ts - now) <= ACTIVITY_MAX_FUTURE_SKEW_SEC
+        valid_sound = sound_ts is not None and (sound_ts - now) <= ACTIVITY_MAX_FUTURE_SKEW_SEC
+
+        prev_motion, prev_sound = self._latest_activity_timestamps()
+        src_motion, src_sound = self._activity_by_source.get(source, (None, None))
+        if (
+            valid_motion
+            and motion_ts is not None
+            and (src_motion is None or motion_ts > src_motion)
+        ):
+            src_motion = motion_ts
+        if valid_sound and sound_ts is not None and (src_sound is None or sound_ts > src_sound):
+            src_sound = sound_ts
+        self._activity_by_source[source] = (src_motion, src_sound)
+
+        if was_seeded and self._config.show_activity_indicators:
+            sound_is_distinct = (
+                valid_sound
+                and sound_ts is not None
+                and (prev_sound is None or (sound_ts - prev_sound) > ACTIVITY_DEDUPE_SEC)
+                and (now - sound_ts) <= ACTIVITY_PULSE_MAX_AGE_SEC
+            )
+            motion_is_distinct = (
+                valid_motion
+                and motion_ts is not None
+                and (prev_motion is None or (motion_ts - prev_motion) > ACTIVITY_DEDUPE_SEC)
+                and (now - motion_ts) <= ACTIVITY_PULSE_MAX_AGE_SEC
+            )
+            if sound_is_distinct:
+                self._canvas.trigger_activity_pulse("sound")
+            elif motion_is_distinct:
+                self._canvas.trigger_activity_pulse("motion")
+        self._refresh_activity_badges()
+
+    def _refresh_activity_badges(self) -> None:
+        if not self._config.show_activity_indicators:
+            self._canvas.set_activity_badges("", "")
+            return
+        now = time.time()
+        latest_motion, latest_sound = self._latest_activity_timestamps()
+        motion_text = ""
+        if latest_motion is not None:
+            raw_age = now - latest_motion
+            if -ACTIVITY_MAX_FUTURE_SKEW_SEC <= raw_age < ACTIVITY_VISIBLE_SEC:
+                motion_text = format_activity_age(max(0.0, raw_age))
+        sound_text = ""
+        if latest_sound is not None:
+            raw_age = now - latest_sound
+            if -ACTIVITY_MAX_FUTURE_SKEW_SEC <= raw_age < ACTIVITY_VISIBLE_SEC:
+                sound_text = format_activity_age(max(0.0, raw_age))
+        self._canvas.set_activity_badges(motion_text, sound_text)
+
+    def _set_show_activity_indicators(self, enabled: bool) -> None:
+        self._config.show_activity_indicators = bool(enabled)
+        self._config.save()
+        self._sync_sleep_poller_state()
+        self._restart_activity_polling()
 
     # ------------------------------------------------------------------ Settings & menus
     def open_settings(self) -> None:
@@ -964,8 +1129,10 @@ class NanitPipWindow(QWidget):
             old_api_url = self._config.api_url
             old_show_sensors = self._config.show_sensors
             old_show_sleep = self._config.show_sleep_status
+            old_show_activity = self._config.show_activity_indicators
             old_access = self._config.nanit_access_token
             old_refresh = self._config.nanit_refresh_token
+            old_baby_uid = self._config.nanit_baby_uid
             old_demo = self._config.demo_mode
             dlg.apply_to_config(self._config)
             self._config.save()
@@ -985,14 +1152,28 @@ class NanitPipWindow(QWidget):
                     self._restart_sensor_polling()
                 else:
                     self._refresh_sensor_badge()
-                if (
-                    self._config.show_sleep_status != old_show_sleep
-                    or self._config.nanit_access_token != old_access
+                cloud_auth_changed = (
+                    self._config.nanit_access_token != old_access
                     or self._config.nanit_refresh_token != old_refresh
-                ):
+                    or self._config.nanit_baby_uid != old_baby_uid
+                )
+                if cloud_auth_changed:
                     self._restart_sleep_polling()
+                elif (
+                    self._config.show_sleep_status != old_show_sleep
+                    or self._config.show_activity_indicators != old_show_activity
+                ):
+                    self._sync_sleep_poller_state()
                 else:
                     self._refresh_sleep_badge()
+                if (
+                    self._config.api_url != old_api_url
+                    or self._config.show_activity_indicators != old_show_activity
+                    or cloud_auth_changed
+                ):
+                    self._restart_activity_polling()
+                else:
+                    self._refresh_activity_badges()
         else:
             # Revert live opacity preview if user cancelled
             self._apply_surface_opacity(self._config.opacity)
@@ -1028,6 +1209,11 @@ class NanitPipWindow(QWidget):
         act_sleep.setCheckable(True)
         act_sleep.setChecked(self._config.show_sleep_status)
         act_sleep.triggered.connect(self._set_show_sleep_status)
+
+        act_activity = menu.addAction("Show Motion & Sound")
+        act_activity.setCheckable(True)
+        act_activity.setChecked(self._config.show_activity_indicators)
+        act_activity.triggered.connect(self._set_show_activity_indicators)
 
         menu.addSeparator()
 
@@ -1241,8 +1427,10 @@ class NanitPipWindow(QWidget):
 
     def _finalize_quit(self) -> None:
         self._sensor_poller.stop()
+        self._activity_poller.stop()
         self._sleep_poller.stop()
         self._sleep_tick_timer.stop()
+        self._canvas.clear_activity_pulse()
         self._player.stop()
         self._demo_timer.stop()
         if self._tray is not None:
