@@ -1473,7 +1473,8 @@ class NanitPipTests(unittest.TestCase):
             poller_err.configure(
                 access_token="access_v1", refresh_token="refresh_v1", baby_uid="baby_1"
             )
-            self._wait_until(lambda: len(expired_err) == 1)
+            self._wait_until(expired_err.__len__)
+            self.assertEqual(len(expired_err), 1)
 
     def test_sensor_poller_and_auth_client_ignore_stale_aborted_replies(self) -> None:
         release_first = threading.Event()
