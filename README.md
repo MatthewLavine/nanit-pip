@@ -22,6 +22,7 @@ Floating Picture-in-Picture viewer for Nanit baby monitor streams, built with Py
 - **Remembers layout** — Restores size, crop, and window position cleanly without jumping.
 - **Fast start & watchdog** — Low-probe RTMP startup, frozen-feed warning, and automatic reconnect.
 - **Live room sensors** — Polls `nanit-web` for temperature (°F/°C) and humidity as a corner badge.
+- **Asleep / awake timer** — Sign in to Nanit Cloud in Settings to display live `Asleep 42m` / `Awake 23m` duration overlays from Nanit's activity timeline.
 - **System tray** — Toggle visibility instantly while keeping the stream warm.
 
 ## Setup
@@ -59,7 +60,7 @@ nanit-pip --demo                                        # test with built-in dem
 nanit-pip --url rtmp://<DOCKER_HOST_IP>:1935/local/<baby_uid>
 ```
 
-The URL and settings are saved to `~/.config/nanit-pip/config.json`. Run `./install.sh --uninstall` to remove.
+The URL and settings are saved to `~/.config/nanit-pip/config.json` (Nanit Cloud tokens are stored separately in `~/.config/nanit-pip/credentials.json` with `0600` permissions). Run `./install.sh --uninstall` to remove.
 
 ## Controls
 

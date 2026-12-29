@@ -15,6 +15,31 @@ def default_config_path() -> Path:
     return base / "nanit-pip" / "config.json"
 
 
+def credentials_path_for(config_path: Path | None = None) -> Path:
+    cfg_path = config_path or default_config_path()
+    return cfg_path.with_name("credentials.json")
+
+
+_CREDENTIAL_FIELDS = frozenset({"nanit_cloud_email", "nanit_access_token", "nanit_refresh_token"})
+
+
+def _write_private_json(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write JSON with 0600 permissions from creation on POSIX."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    tmp_path = path.with_suffix(".tmp")
+    if os.name == "posix":
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+    else:
+        tmp_path.write_bytes(payload)
+    tmp_path.replace(path)
+
+
 @dataclass
 class CropRect:
     """Normalized crop rectangle in [0.0, 1.0] image coordinates."""
@@ -41,6 +66,11 @@ class AppConfig:
     api_url: str = ""
     show_sensors: bool = True
     temperature_unit: str = "F"
+    show_sleep_status: bool = True
+    nanit_cloud_email: str = ""
+    nanit_access_token: str = ""
+    nanit_refresh_token: str = ""
+    nanit_baby_uid: str = ""
     crop: CropRect = field(default_factory=CropRect)
     always_on_top: bool = True
     on_all_desktops: bool = True
@@ -59,11 +89,27 @@ class AppConfig:
     @classmethod
     def load(cls, path: Path | None = None) -> AppConfig:
         cfg_path = path or default_config_path()
-        if not cfg_path.exists():
-            return cls()
-        try:
-            raw: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        creds_path = credentials_path_for(cfg_path)
+
+        raw: dict[str, Any] = {}
+        if cfg_path.exists():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw = loaded
+            except (OSError, json.JSONDecodeError):
+                raw = {}
+
+        creds_raw: dict[str, Any] = {}
+        if creds_path.exists():
+            try:
+                loaded_creds = json.loads(creds_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_creds, dict):
+                    creds_raw = loaded_creds
+            except (OSError, json.JSONDecodeError):
+                creds_raw = {}
+
+        if not raw and not creds_raw:
             return cls()
 
         crop_raw = raw.get("crop")
@@ -85,11 +131,23 @@ class AppConfig:
         raw_unit = str(raw.get("temperature_unit", "F")).upper()
         temperature_unit = "C" if raw_unit == "C" else "F"
 
-        return cls(
+        has_legacy_creds = any(field in raw for field in _CREDENTIAL_FIELDS)
+        email = str(creds_raw.get("nanit_cloud_email", "") or raw.get("nanit_cloud_email", ""))
+        access = str(creds_raw.get("nanit_access_token", "") or raw.get("nanit_access_token", ""))
+        refresh = str(
+            creds_raw.get("nanit_refresh_token", "") or raw.get("nanit_refresh_token", "")
+        )
+
+        cfg = cls(
             stream_url=str(raw.get("stream_url", "")),
             api_url=str(raw.get("api_url", "")),
             show_sensors=bool(raw.get("show_sensors", True)),
             temperature_unit=temperature_unit,
+            show_sleep_status=bool(raw.get("show_sleep_status", True)),
+            nanit_cloud_email=email,
+            nanit_access_token=access,
+            nanit_refresh_token=refresh,
+            nanit_baby_uid=str(raw.get("nanit_baby_uid", "")),
             crop=crop,
             always_on_top=bool(raw.get("always_on_top", True)),
             on_all_desktops=bool(raw.get("on_all_desktops", True)),
@@ -105,12 +163,38 @@ class AppConfig:
             demo_mode=bool(raw.get("demo_mode", False)),
             stale_timeout_sec=max(4, min(60, int(raw.get("stale_timeout_sec", 10)))),
         )
+        # Migrate any legacy tokens out of config.json into credentials.json.
+        if has_legacy_creds:
+            try:
+                cfg.save(cfg_path)
+            except OSError:
+                pass
+        return cfg
+
+    def has_nanit_cloud_auth(self) -> bool:
+        return bool(self.nanit_access_token or self.nanit_refresh_token)
 
     def save(self, path: Path | None = None) -> None:
         cfg_path = path or default_config_path()
+        creds_path = credentials_path_for(cfg_path)
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         self.crop = self.crop.clamped()
-        data = asdict(self)
+
+        all_data = asdict(self)
+        cfg_data = {k: v for k, v in all_data.items() if k not in _CREDENTIAL_FIELDS}
         tmp_path = cfg_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        tmp_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
         tmp_path.replace(cfg_path)
+
+        if self.has_nanit_cloud_auth():
+            creds_data = {
+                "nanit_cloud_email": self.nanit_cloud_email,
+                "nanit_access_token": self.nanit_access_token,
+                "nanit_refresh_token": self.nanit_refresh_token,
+            }
+            _write_private_json(creds_path, creds_data)
+        else:
+            try:
+                creds_path.unlink(missing_ok=True)
+            except OSError:
+                pass
