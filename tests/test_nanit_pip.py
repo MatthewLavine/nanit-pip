@@ -12,7 +12,7 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stdout
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -1265,7 +1265,7 @@ class NanitPipTests(unittest.TestCase):
         state["babies_status"] = 200
         names.clear()
         poller.request_baby_name()
-        self._wait_until(lambda: len(names) == 1)
+        self._wait_until(lambda: len(names) == 1 and poller._active_reply is None)
         self.assertEqual(names, ["Maya"])
 
         # 5. fetch_baby_name_once() fetches /babies without starting timer or calling /events
@@ -1331,6 +1331,258 @@ class NanitPipTests(unittest.TestCase):
 
             self.assertEqual(sleep_cfg.call_count, 1)
             self.assertTrue(sleep_cfg.call_args.kwargs["need_baby_name"])
+
+    def test_sleep_poller_transient_refresh_failure_does_not_logout(self) -> None:
+        now_ts = int(time.time())
+        state: dict[str, Any] = {
+            "refresh_status": 503,
+            "refresh_body": None,
+            "events_status_on_v2": 200,
+            "refresh_calls": 0,
+        }
+
+        class _RefreshHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send_raw(self, code: int, raw: bytes) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _send_json(self, code: int, body: dict[str, Any]) -> None:
+                self._send_raw(code, json.dumps(body).encode("utf-8"))
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/tokens/refresh":
+                    state["refresh_calls"] += 1
+                    code = int(state["refresh_status"])
+                    if state["refresh_body"] is not None:
+                        self._send_raw(code, state["refresh_body"])
+                    elif code == 200:
+                        self._send_json(
+                            200,
+                            {"access_token": "access_v2", "refresh_token": "refresh_v2"},
+                        )
+                    else:
+                        self._send_json(code, {"error": "Upstream unavailable"})
+                    return
+                self._send_json(404, {"error": "Not found"})
+
+            def do_GET(self) -> None:
+                auth = self.headers.get("Authorization", "")
+                if self.path.startswith("/babies/baby_1/events"):
+                    if auth != "access_v2":
+                        self._send_json(401, {"error": "Expired"})
+                        return
+                    code = int(state["events_status_on_v2"])
+                    if code != 200:
+                        self._send_json(code, {"error": "Error"})
+                        return
+                    self._send_json(
+                        200,
+                        {"events": [{"uid": "ev_1", "key": "FELL_ASLEEP", "time": now_ts - 900}]},
+                    )
+                    return
+                self._send_json(404, {"error": "Not found"})
+
+        server = HTTPServer(("127.0.0.1", 0), _RefreshHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        poller = SleepPoller(interval_ms=60_000, base_url=f"http://127.0.0.1:{port}")
+        self.addCleanup(poller.stop)
+        statuses: list[SleepStatus | None] = []
+        rotated: list[tuple[str, str]] = []
+        expired: list[str] = []
+        poller.status_updated.connect(statuses.append)
+        poller.tokens_updated.connect(lambda a, r: rotated.append((a, r)))
+        poller.auth_expired.connect(expired.append)
+
+        # Poll 1: /events -> 401 -> /tokens/refresh -> 503 (transient)
+        poller.configure(access_token="access_v1", refresh_token="refresh_v1", baby_uid="baby_1")
+        self._wait_until(lambda: state["refresh_calls"] == 1 and poller._active_reply is None)
+        self.assertEqual(expired, [])
+        self.assertFalse(poller._retried_after_refresh)
+        self.assertEqual(poller._refresh_token, "refresh_v1")
+
+        # Poll 2: malformed 200 JSON is transient (does not log out)
+        state["refresh_status"] = 200
+        state["refresh_body"] = b"not-json"
+        poller._poll_once()
+        self._wait_until(lambda: state["refresh_calls"] == 2 and poller._active_reply is None)
+        self.assertEqual(expired, [])
+        self.assertEqual(statuses, [])
+
+        # Poll 3: 3rd consecutive transient refresh failure (missing tokens) clears stale status
+        state["refresh_body"] = b'{"access_token": "only_one"}'
+        poller._poll_once()
+        self._wait_until(lambda: state["refresh_calls"] == 3 and poller._active_reply is None)
+        self.assertEqual(expired, [])
+        self.assertEqual(statuses, [None])
+        self.assertEqual(poller._refresh_token, "refresh_v1")
+
+        # Direct network_error=True on HTTP 200 refresh is also treated as transient
+        poller._retried_after_refresh = True
+        poller._handle_refresh_response(
+            200,
+            b'{"access_token": "a", "refresh_token": "r"}',
+            network_error=True,
+        )
+        self.assertFalse(poller._retried_after_refresh)
+        self.assertEqual(expired, [])
+
+        # Poll 4: /tokens/refresh recovers -> retries /events -> succeeds without logging out
+        state["refresh_status"] = 200
+        state["refresh_body"] = None
+        statuses.clear()
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 1 and len(rotated) == 1)
+        self.assertEqual(expired, [])
+        self.assertEqual(poller._consecutive_refresh_failures, 0)
+        self.assertEqual(rotated[0], ("access_v2", "refresh_v2"))
+        assert statuses[0] is not None
+        self.assertEqual(statuses[0].state, SLEEP_STATE_ASLEEP)
+
+        # Genuine post-refresh 401 logs out after exactly one refresh (no infinite loop)
+        poller2 = SleepPoller(interval_ms=60_000, base_url=f"http://127.0.0.1:{port}")
+        self.addCleanup(poller2.stop)
+        expired2: list[str] = []
+        poller2.auth_expired.connect(expired2.append)
+        refresh_before = state["refresh_calls"]
+        state["events_status_on_v2"] = 401
+        poller2.configure(access_token="access_v1", refresh_token="refresh_v1", baby_uid="baby_1")
+        self._wait_until(lambda: len(expired2) == 1)
+        self.assertEqual(state["refresh_calls"], refresh_before + 1)
+
+        # Non-transient 4xx (e.g. 400 / 403) on /tokens/refresh immediately expires auth
+        for err_code in (400, 403):
+            poller_err = SleepPoller(interval_ms=60_000, base_url=f"http://127.0.0.1:{port}")
+            self.addCleanup(poller_err.stop)
+            expired_err: list[str] = []
+            poller_err.auth_expired.connect(expired_err.append)
+            state["refresh_status"] = err_code
+            state["refresh_body"] = None
+            poller_err.configure(
+                access_token="access_v1", refresh_token="refresh_v1", baby_uid="baby_1"
+            )
+            self._wait_until(expired_err.__len__)
+            self.assertEqual(len(expired_err), 1)
+
+    def test_sensor_poller_and_auth_client_ignore_stale_aborted_replies(self) -> None:
+        release_first = threading.Event()
+        first_started = threading.Event()
+        first_finished = threading.Event()
+        req_count = {"status": 0, "login": 0}
+
+        class _RaceHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
+
+            def do_GET(self) -> None:
+                if self.path == "/api/status":
+                    req_count["status"] += 1
+                    if req_count["status"] == 1:
+                        try:
+                            first_started.set()
+                            release_first.wait(timeout=2.0)
+                            self._send_json(
+                                200,
+                                {"babies": [{"uid": "b1", "temperature": 19.0, "humidity": 40.0}]},
+                            )
+                        finally:
+                            first_finished.set()
+                        return
+                    self._send_json(
+                        200,
+                        {"babies": [{"uid": "b2", "temperature": 22.5, "humidity": 55.0}]},
+                    )
+                    return
+                self._send_json(404, {})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/login":
+                    req_count["login"] += 1
+                    if req_count["login"] == 1:
+                        try:
+                            first_started.set()
+                            release_first.wait(timeout=2.0)
+                            self._send_json(401, {"error": "Stale error"})
+                        finally:
+                            first_finished.set()
+                        return
+                    self._send_json(
+                        201,
+                        {"access_token": "fresh_acc", "refresh_token": "fresh_ref"},
+                    )
+                    return
+                self._send_json(404, {})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _RaceHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(release_first.set)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        base_url = f"http://127.0.0.1:{port}"
+
+        # 1. SensorPoller: aborting in-flight request via reconfigure must not poison new request
+        sp = SensorPoller(interval_ms=60_000)
+        self.addCleanup(sp.stop)
+        readings: list[SensorReading | None] = []
+        sp.reading_updated.connect(readings.append)
+        sp.configure(f"{base_url}/api/status", preferred_uid="b1")
+        self._wait_until(first_started.is_set)
+        sp.configure(f"{base_url}/api/status", preferred_uid="b2")
+        release_first.set()
+        self._wait_until(lambda: len(readings) == 1 and first_finished.is_set())
+        self._app.processEvents()
+        self.assertEqual(len(readings), 1)
+        assert readings[0] is not None
+        self.assertEqual(readings[0].baby_uid, "b2")
+        self.assertEqual(sp._consecutive_errors, 0)
+
+        # 2. NanitAuthClient: starting a second login cancels the first without emitting auth_failed
+        first_started.clear()
+        first_finished.clear()
+        release_first.clear()
+        auth = NanitAuthClient(base_url=base_url)
+        self.addCleanup(auth.cancel)
+        failures: list[str] = []
+        authed: list[tuple[str, str]] = []
+        auth.auth_failed.connect(failures.append)
+        auth.authenticated.connect(lambda a, r: authed.append((a, r)))
+        auth.login("parent@example.com", "old")
+        self._wait_until(first_started.is_set)
+        auth.login("parent@example.com", "new")
+        release_first.set()
+        self._wait_until(lambda: len(authed) == 1 and first_finished.is_set())
+        self._app.processEvents()
+        self.assertEqual(len(authed), 1)
+        self.assertEqual(authed[0], ("fresh_acc", "fresh_ref"))
+        self.assertEqual(failures, [])
 
 
 if __name__ == "__main__":
