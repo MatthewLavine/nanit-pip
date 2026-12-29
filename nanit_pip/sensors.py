@@ -297,9 +297,14 @@ class SensorPoller(QObject):
         self._timer.stop()
         self._active_is_history = False
         if self._active_reply is not None:
-            self._active_reply.abort()
-            self._active_reply.deleteLater()
+            reply = self._active_reply
             self._active_reply = None
+            try:
+                reply.finished.disconnect(self._on_reply_finished)
+            except RuntimeError:
+                pass
+            reply.abort()
+            reply.deleteLater()
 
     def _start_request(self, url: str, *, is_history: bool) -> None:
         req = QNetworkRequest(QUrl(url))
@@ -320,12 +325,16 @@ class SensorPoller(QObject):
             self.reading_updated.emit(None)
 
     def _on_reply_finished(self) -> None:
-        reply = self._active_reply
+        sender = self.sender()
+        if not isinstance(sender, QNetworkReply):
+            return
+        if sender is not self._active_reply:
+            sender.deleteLater()
+            return
+        reply = sender
         is_history = self._active_is_history
         self._active_reply = None
         self._active_is_history = False
-        if reply is None:
-            return
         try:
             if reply.error() != QNetworkReply.NetworkError.NoError:
                 self._record_error()
