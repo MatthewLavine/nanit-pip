@@ -202,9 +202,7 @@ def update_sleep_log(
     if complete_after is not None:
         uids = {e.uid for e in batch}
         kept = {
-            uid: ev
-            for uid, ev in kept.items()
-            if ev.timestamp <= complete_after or uid in uids
+            uid: ev for uid, ev in kept.items() if ev.timestamp <= complete_after or uid in uids
         }
     for ev in batch:
         if sleep_state_of(ev) is not None:
