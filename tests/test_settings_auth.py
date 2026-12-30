@@ -88,7 +88,36 @@ class SettingsAuthPreservationTests(unittest.TestCase):
         self.assertEqual(cfg.nanit_refresh_token, "")
         self.assertEqual(cfg.nanit_baby_uid, "")
 
-        # Explicit Sign In applies newly authenticated credentials
+        # Sign Out followed by cancelled Sign In still applies the sign-out
+        cancelled_login = mock.MagicMock()
+        cancelled_login.exec.return_value = QDialog.DialogCode.Rejected
+        with mock.patch("nanit_pip.settings_dialog.NanitLoginDialog", return_value=cancelled_login):
+            dlg._on_nanit_auth_clicked()
+        cfg.nanit_access_token = "should_be_cleared"
+        dlg.apply_to_config(cfg)
+        self.assertEqual(cfg.nanit_access_token, "")
+
+    def test_fresh_signed_out_sign_in_and_cancel_handling(self) -> None:
+        # 1. Cancelled Sign In from signed-out dialog leaves _auth_modified False
+        cfg = AppConfig(nanit_baby_uid="existing_uid")
+        dlg_cancel = SettingsDialog(cfg)
+        self.addCleanup(dlg_cancel.close)
+        cancelled_login = mock.MagicMock()
+        cancelled_login.exec.return_value = QDialog.DialogCode.Rejected
+        with mock.patch("nanit_pip.settings_dialog.NanitLoginDialog", return_value=cancelled_login):
+            dlg_cancel._on_nanit_auth_clicked()
+        self.assertFalse(dlg_cancel._auth_modified)
+        cfg.nanit_access_token = "rotated_elsewhere"
+        dlg_cancel.apply_to_config(cfg)
+        self.assertEqual(cfg.nanit_access_token, "rotated_elsewhere")
+        self.assertEqual(cfg.nanit_baby_uid, "existing_uid")
+
+        # 2. Fresh signed-out dialog accepting Sign In independently sets _auth_modified = True
+        cfg2 = AppConfig(nanit_baby_uid="stale_uid")
+        dlg_login = SettingsDialog(cfg2)
+        self.addCleanup(dlg_login.close)
+        self.assertFalse(dlg_login._auth_modified)
+
         fake_login = mock.MagicMock()
         fake_login.email = "new@example.com"
         fake_login.access_token = "access_new"
@@ -96,13 +125,14 @@ class SettingsAuthPreservationTests(unittest.TestCase):
         fake_login.exec.return_value = QDialog.DialogCode.Accepted
 
         with mock.patch("nanit_pip.settings_dialog.NanitLoginDialog", return_value=fake_login):
-            dlg._on_nanit_auth_clicked()
+            dlg_login._on_nanit_auth_clicked()
 
-        dlg.apply_to_config(cfg)
-        self.assertEqual(cfg.nanit_cloud_email, "new@example.com")
-        self.assertEqual(cfg.nanit_access_token, "access_new")
-        self.assertEqual(cfg.nanit_refresh_token, "refresh_new")
-        self.assertEqual(cfg.nanit_baby_uid, "")
+        self.assertTrue(dlg_login._auth_modified)
+        dlg_login.apply_to_config(cfg2)
+        self.assertEqual(cfg2.nanit_cloud_email, "new@example.com")
+        self.assertEqual(cfg2.nanit_access_token, "access_new")
+        self.assertEqual(cfg2.nanit_refresh_token, "refresh_new")
+        self.assertEqual(cfg2.nanit_baby_uid, "")
 
 
 if __name__ == "__main__":
