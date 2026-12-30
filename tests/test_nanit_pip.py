@@ -87,6 +87,11 @@ class NanitPipTests(unittest.TestCase):
             os.environ["XDG_CONFIG_HOME"] = cls._prev_xdg
         cls._tmp_xdg.cleanup()
 
+    def setUp(self) -> None:
+        kwin_patch = mock.patch("nanit_pip.app.is_kwin_available", return_value=False)
+        kwin_patch.start()
+        self.addCleanup(kwin_patch.stop)
+
     def test_config_roundtrip_and_clamping(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "config.json"
@@ -1666,6 +1671,171 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual(len(authed), 1)
         self.assertEqual(authed[0], ("fresh_acc", "fresh_ref"))
         self.assertEqual(failures, [])
+
+    def test_reconnect_backoff_watchdog_and_window_lifecycle(self) -> None:
+        cfg = AppConfig(
+            stream_url="rtmp://192.168.1.50:1935/local/abc12345",
+            demo_mode=False,
+            show_sensors=False,
+            show_sleep_status=False,
+            show_activity_indicators=False,
+            stale_timeout_sec=10,
+        )
+        with (
+            mock.patch("nanit_pip.app.QMediaPlayer.setSource"),
+            mock.patch("nanit_pip.app.QMediaPlayer.play"),
+        ):
+            win = NanitPipWindow(cfg)
+            self.addCleanup(win.close)
+
+            # 1. Paired error + EndOfMedia does not double-increment backoff or clobber status
+            win._schedule_reconnect("Stream error (timeout)")
+            self.assertEqual(win._reconnect_attempt, 1)
+            self.assertTrue(win._reconnect_timer.isActive())
+            self.assertEqual(
+                win._canvas._status_text,
+                "Stream error (timeout) — reconnecting in 2s",
+            )
+            win._schedule_reconnect("Stream ended")
+            self.assertEqual(win._reconnect_attempt, 1)
+            self.assertEqual(
+                win._canvas._status_text,
+                "Stream error (timeout) — reconnecting in 2s",
+            )
+
+            # 2. Reconnecting after a prior frame resets _has_received_frame so slow reconnect
+            #    does not falsely show "Feed frozen" at 4s; post-frame stalls still trigger properly
+            win._reconnect_timer.stop()
+            win._has_received_frame = True
+            win._last_frame_at = time.monotonic() - 12.0
+            win._connect_stream(reconnecting=True)
+            self.assertFalse(win._has_received_frame)
+            win._stream_started_at = time.monotonic() - 5.0
+            win._on_watchdog_tick()
+            self.assertEqual(win._canvas._badge_label, "Reconnecting")
+            self.assertNotIn("Feed frozen", win._canvas._status_text)
+
+            win._has_received_frame = True
+            win._last_frame_at = time.monotonic() - 5.0
+            win._on_watchdog_tick()
+            self.assertIn("Feed frozen", win._canvas._status_text)
+
+            win._last_frame_at = time.monotonic() - 11.0
+            win._on_watchdog_tick()
+            self.assertIn("Stream stalled", win._canvas._status_text)
+            self.assertTrue(win._reconnect_timer.isActive())
+            win._reconnect_timer.stop()
+
+            # 3. _show_from_tray() triggers schedule_kwin_sync once whether hidden or visible
+            with mock.patch.object(win, "schedule_kwin_sync") as kwin_sync:
+                win.hide()
+                win._show_from_tray()
+                self._app.processEvents()
+                self.assertEqual(kwin_sync.call_count, 1)
+                win._show_from_tray()
+                self._app.processEvents()
+                self.assertEqual(kwin_sync.call_count, 2)
+
+            # 4. Closing with a visible tray hides to tray and updates menu label without quitting
+            fake_tray = mock.MagicMock()
+            fake_tray.isVisible.return_value = True
+            fake_action = mock.MagicMock()
+            win._tray = fake_tray
+            win._act_show_hide = fake_action
+            win.close()
+            self.assertFalse(win.isVisible())
+            self.assertFalse(win._quitting)
+            fake_action.setText.assert_called_with("Show PiP Window")
+
+            # 5. Session logout (commitDataRequest) allows closeEvent to accept even with tray
+            win.show()
+            win._on_commit_data_request(object())
+            self.assertTrue(win._quitting)
+            self.assertFalse(win._watchdog_timer.isActive())
+            win.close()
+            self.assertFalse(win.isVisible())
+
+            # 6. Closing when tray exists but is hidden quits cleanly instead of trapping window
+            win2 = NanitPipWindow(cfg)
+            self.addCleanup(win2.close)
+            hidden_tray = mock.MagicMock()
+            hidden_tray.isVisible.return_value = False
+            win2._tray = hidden_tray
+            win2.show()
+            win2._reconnect_timer.start(5000)
+            win2._hud_hide_timer.start(5000)
+            win2._resize_save_timer.start(5000)
+            win2._aspect_snap_timer.start(5000)
+            win2._pos_query_timer.start(5000)
+            win2._demo_timer.start(5000)
+            with mock.patch.object(self._app, "quit") as app_quit:
+                win2.close()
+                app_quit.assert_called_once()
+            self.assertTrue(win2._quitting)
+            self.assertFalse(win2.isVisible())
+            for timer in (
+                win2._watchdog_timer,
+                win2._reconnect_timer,
+                win2._sleep_tick_timer,
+                win2._hud_hide_timer,
+                win2._resize_save_timer,
+                win2._aspect_snap_timer,
+                win2._pos_query_timer,
+                win2._demo_timer,
+            ):
+                self.assertFalse(timer.isActive())
+            # Quitting guards prevent re-arming reconnect/KWin during shutdown
+            win2._schedule_reconnect("Late error")
+            self.assertFalse(win2._reconnect_timer.isActive())
+            with mock.patch("nanit_pip.app.apply_window_state") as apply_kwin:
+                win2._kwin_available = True
+                win2._apply_kwin_state(restore_position=True)
+                apply_kwin.assert_not_called()
+
+            # 7. Closing with KWin enabled defers finalize_quit in normal mode, immediate in crop
+            win3 = NanitPipWindow(cfg)
+            self.addCleanup(win3.close)
+            win3._tray = None
+            win3._kwin_available = True
+            with (
+                mock.patch("nanit_pip.app.arm_window_placement"),
+                mock.patch.object(win3, "schedule_kwin_sync"),
+            ):
+                win3.show()
+            with (
+                mock.patch.object(win3, "_capture_window_position") as cap_pos,
+                mock.patch("nanit_pip.app.QTimer.singleShot") as single_shot,
+            ):
+                win3.close()
+                cap_pos.assert_called_once()
+                single_shot.assert_called_once_with(180, win3._finalize_quit)
+                self.assertTrue(win3._quitting)
+                self.assertFalse(win3._watchdog_timer.isActive())
+                self.assertFalse(win3._reconnect_timer.isActive())
+            with mock.patch.object(self._app, "quit") as app_quit:
+                win3._finalize_quit()
+                app_quit.assert_called_once()
+            self.assertFalse(win3.isVisible())
+
+            win4 = NanitPipWindow(cfg)
+            self.addCleanup(win4.close)
+            win4._tray = None
+            win4._kwin_available = True
+            with (
+                mock.patch("nanit_pip.app.arm_window_placement"),
+                mock.patch.object(win4, "schedule_kwin_sync"),
+            ):
+                win4.show()
+            win4._canvas.set_crop_mode(True)
+            with (
+                mock.patch.object(win4, "_capture_window_position") as cap_pos,
+                mock.patch.object(self._app, "quit") as app_quit,
+            ):
+                win4.close()
+                cap_pos.assert_not_called()
+                app_quit.assert_called_once()
+            self.assertTrue(win4._quitting)
+            self.assertFalse(win4.isVisible())
 
 
 if __name__ == "__main__":
