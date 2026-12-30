@@ -181,20 +181,23 @@ def _clamp_position_to_screens(
 
     w = max(1, int(width))
     h = max(1, int(height))
-    win_rect = QRect(x, y, w, h)
     min_vis_w = min(80, w)
     min_vis_h = min(60, h)
+    # Use Python arbitrary-precision ints (QRect overflows on int32-edge coordinates)
     for rect in rects:
-        inter = rect.intersected(win_rect)
-        if inter.width() >= min_vis_w and inter.height() >= min_vis_h:
+        ix1 = max(rect.x(), x)
+        iy1 = max(rect.y(), y)
+        ix2 = min(rect.x() + rect.width(), x + w)
+        iy2 = min(rect.y() + rect.height(), y + h)
+        if (ix2 - ix1) >= min_vis_w and (iy2 - iy1) >= min_vis_h:
             return (x, y)
 
     win_cx = x + w // 2
     win_cy = y + h // 2
     best = min(
         rects,
-        key=lambda r: abs(win_cx - (r.x() + r.width() // 2))
-        + abs(win_cy - (r.y() + r.height() // 2)),
+        key=lambda r: max(r.x() - win_cx, 0, win_cx - (r.x() + r.width()))
+        + max(r.y() - win_cy, 0, win_cy - (r.y() + r.height())),
     )
     max_x = max(best.x(), best.x() + best.width() - w)
     max_y = max(best.y(), best.y() + best.height() - h)
@@ -225,6 +228,7 @@ class NanitPipWindow(QWidget):
         self._armed_initial_placement = False
         self._quitting = False
         self._player_signals_connected = False
+        self._app_signals_connected = False
         self._blur_enabled = False
 
         self._pos_receiver = KWinPositionReceiver(self)
@@ -352,6 +356,7 @@ class NanitPipWindow(QWidget):
         if isinstance(app, QGuiApplication):
             app.commitDataRequest.connect(self._on_commit_data_request)
             app.aboutToQuit.connect(self._on_app_about_to_quit)
+            self._app_signals_connected = True
 
         # Start playback
         self.start_feed()
@@ -1612,13 +1617,15 @@ class NanitPipWindow(QWidget):
             self._finalize_quit()
 
     def _finalize_quit(self) -> None:
+        self._quitting = True
         self._stop_runtime_activity()
         cleanup_pending_scripts()
         if self._tray is not None:
             self._tray.hide()
         self.hide()
         app = QApplication.instance()
-        if isinstance(app, QGuiApplication):
+        if self._app_signals_connected and isinstance(app, QGuiApplication):
+            self._app_signals_connected = False
             try:
                 app.commitDataRequest.disconnect(self._on_commit_data_request)
             except RuntimeError:
