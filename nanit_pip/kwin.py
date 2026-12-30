@@ -122,7 +122,7 @@ def _is_safe_for_system_kf6_blur() -> bool:
             return False
         if (Path(pyside_file).resolve().parent / "Qt" / "lib").is_dir():
             return False
-    except Exception:
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
         return False
     try:
         maps_text = Path("/proc/self/maps").read_text(encoding="utf-8", errors="ignore")
@@ -291,7 +291,7 @@ def _cleanup_script(plugin_name: str) -> None:
                 )
                 if iface.isValid():
                     iface.call("unloadScript", plugin_name)
-    except Exception:
+    except (OSError, RuntimeError, TypeError, ValueError):
         pass
     finally:
         try:
