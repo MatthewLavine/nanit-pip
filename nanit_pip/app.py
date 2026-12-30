@@ -196,8 +196,10 @@ def _clamp_position_to_screens(
     win_cy = y + h // 2
     best = min(
         rects,
-        key=lambda r: max(r.x() - win_cx, 0, win_cx - (r.x() + r.width()))
-        + max(r.y() - win_cy, 0, win_cy - (r.y() + r.height())),
+        key=lambda r: (
+            max(r.x() - win_cx, 0, win_cx - (r.x() + r.width()))
+            + max(r.y() - win_cy, 0, win_cy - (r.y() + r.height()))
+        ),
     )
     max_x = max(best.x(), best.x() + best.width() - w)
     max_y = max(best.y(), best.y() + best.height() - h)
