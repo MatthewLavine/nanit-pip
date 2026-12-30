@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -33,6 +33,7 @@ class VideoCanvas(QWidget):
     context_menu_requested = Signal(QPointF)
     resize_started = Signal(object)
     move_started = Signal()
+    window_drag_finished = Signal(str)
     pointer_activity = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -72,6 +73,13 @@ class VideoCanvas(QWidget):
         self._drag_start_img_pt = QPointF()
         self._drag_start_crop = CropRect()
 
+        # Fallback manual drag state when startSystemMove/startSystemResize is unavailable
+        self._window_drag_mode: str | None = None  # "move" | "resize"
+        self._window_drag_edges: Qt.Edge = Qt.Edge(0)
+        self._window_drag_start_global = QPointF()
+        self._window_drag_start_pos = QPoint()
+        self._window_drag_start_geom = QRect()
+
     # ------------------------------------------------------------------ state
     def set_frame(self, image: QImage) -> None:
         self._frame = image
@@ -100,6 +108,7 @@ class VideoCanvas(QWidget):
     def set_crop_mode(self, enabled: bool) -> None:
         self._crop_mode = enabled
         self._drag_mode = None
+        self._end_window_drag()
         if enabled:
             self._draft_crop = CropRect(self._crop.x, self._crop.y, self._crop.w, self._crop.h)
             self.setCursor(Qt.CursorShape.CrossCursor)
@@ -109,6 +118,19 @@ class VideoCanvas(QWidget):
 
     def is_crop_mode(self) -> bool:
         return self._crop_mode
+
+    def is_window_dragging(self) -> bool:
+        return self._window_drag_mode is not None
+
+    def _end_window_drag(self) -> None:
+        mode = self._window_drag_mode
+        if mode is None:
+            return
+        self._window_drag_mode = None
+        self._window_drag_edges = Qt.Edge(0)
+        if not self._crop_mode:
+            self.unsetCursor()
+        self.window_drag_finished.emit(mode)
 
     def reset_draft_crop(self) -> None:
         self._draft_crop = CropRect(0.0, 0.0, 1.0, 1.0)
@@ -745,6 +767,7 @@ class VideoCanvas(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
         if event.button() == Qt.MouseButton.RightButton:
+            self._end_window_drag()
             self.context_menu_requested.emit(event.globalPosition())
             event.accept()
             return
@@ -774,20 +797,77 @@ class VideoCanvas(QWidget):
             event.accept()
             return
 
-        # Normal PiP mode: native Wayland compositor resize/move
-        win = self.window().windowHandle()
-        if win is not None:
-            edges = self._resize_edges_at(pos)
-            if edges != Qt.Edge(0):
-                self.resize_started.emit(edges)
-                win.startSystemResize(edges)
-            else:
-                self.move_started.emit()
-                win.startSystemMove()
+        # Normal PiP mode: prefer native compositor resize/move, fall back to manual Qt drag
+        # on platforms where startSystemResize/startSystemMove is unsupported (e.g. macOS).
+        self._end_window_drag()
+        top = self.window()
+        if top is None:
+            super().mousePressEvent(event)
+            return
+
+        edges = self._resize_edges_at(pos)
+        win = top.windowHandle()
+        if edges != Qt.Edge(0):
+            self.resize_started.emit(edges)
+            if win is not None and win.startSystemResize(edges):
+                event.accept()
+                return
+            self._window_drag_mode = "resize"
+            self._window_drag_edges = edges
+            self._window_drag_start_global = event.globalPosition()
+            self._window_drag_start_pos = top.pos()
+            self._window_drag_start_geom = top.geometry()
+            self.setCursor(QCursor(self._cursor_for_edges(edges)))
             event.accept()
             return
 
-        super().mousePressEvent(event)
+        self.move_started.emit()
+        if win is not None and win.startSystemMove():
+            event.accept()
+            return
+        self._window_drag_mode = "move"
+        self._window_drag_edges = Qt.Edge(0)
+        self._window_drag_start_global = event.globalPosition()
+        self._window_drag_start_pos = top.pos()
+        self._window_drag_start_geom = top.geometry()
+        self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+        event.accept()
+
+    def _apply_manual_window_drag(self, global_pos: QPointF) -> None:
+        top = self.window()
+        if top is None:
+            return
+        dx = round(global_pos.x() - self._window_drag_start_global.x())
+        dy = round(global_pos.y() - self._window_drag_start_global.y())
+
+        if self._window_drag_mode == "move":
+            top.move(self._window_drag_start_pos.x() + dx, self._window_drag_start_pos.y() + dy)
+            return
+
+        g = self._window_drag_start_geom
+        left = g.x()
+        top_y = g.y()
+        right = g.x() + g.width()
+        bottom = g.y() + g.height()
+        min_w = max(1, top.minimumWidth())
+        min_h = max(1, top.minimumHeight())
+        max_w = max(min_w, top.maximumWidth())
+        max_h = max(min_h, top.maximumHeight())
+
+        if self._window_drag_edges & Qt.Edge.LeftEdge:
+            new_w = max(min_w, min(max_w, right - (left + dx)))
+            left = right - new_w
+        if self._window_drag_edges & Qt.Edge.RightEdge:
+            new_w = max(min_w, min(max_w, (right + dx) - left))
+            right = left + new_w
+        if self._window_drag_edges & Qt.Edge.TopEdge:
+            new_h = max(min_h, min(max_h, bottom - (top_y + dy)))
+            top_y = bottom - new_h
+        if self._window_drag_edges & Qt.Edge.BottomEdge:
+            new_h = max(min_h, min(max_h, (bottom + dy) - top_y))
+            bottom = top_y + new_h
+
+        top.setGeometry(left, top_y, right - left, bottom - top_y)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
@@ -836,6 +916,14 @@ class VideoCanvas(QWidget):
             event.accept()
             return
 
+        if self._window_drag_mode is not None:
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                self._end_window_drag()
+            else:
+                self._apply_manual_window_drag(event.globalPosition())
+                event.accept()
+                return
+
         edges = self._resize_edges_at(pos)
         self.setCursor(QCursor(self._cursor_for_edges(edges)))
         self.pointer_activity.emit()
@@ -846,11 +934,29 @@ class VideoCanvas(QWidget):
             self._drag_mode = None
             event.accept()
             return
+        if self._window_drag_mode is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._end_window_drag()
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if not self._crop_mode and event.button() == Qt.MouseButton.LeftButton:
+            self._end_window_drag()
             self.double_clicked.emit()
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._end_window_drag()
+        super().hideEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        self._end_window_drag()
+        super().focusOutEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self._end_window_drag()
+        super().changeEvent(event)
