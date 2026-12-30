@@ -189,6 +189,83 @@ class NanitPipTests(unittest.TestCase):
             self.assertNotIn("nanit_refresh_token", scrubbed_cfg)
             self.assertNotIn("nanit_cloud_email", scrubbed_cfg)
 
+    def test_config_load_handles_corrupt_types_nulls_and_non_finite_values(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            creds_path = credentials_path_for(cfg_path)
+            huge_int = "1" + ("0" * 400)
+            cfg_path.write_text(
+                '{"stream_url": null, "api_url": 123, "baby_name": null, '
+                '"show_sensors": null, "always_on_top": 0, "muted": null, '
+                '"demo_mode": "yes", "skip_taskbar": 1, '
+                f'"temperature_unit": null, "volume": {huge_int}, "opacity": Infinity, '
+                f'"window_x": {huge_int}, "window_y": 1e30, "window_width": "bad", '
+                '"window_height": false, "stale_timeout_sec": null, '
+                f'"crop": {{"x": {huge_int}, "y": "oops", "w": NaN, "h": Infinity}}}}',
+                encoding="utf-8",
+            )
+            creds_path.write_text(
+                '{"nanit_cloud_email": null, "nanit_access_token": 99, '
+                '"nanit_refresh_token": null}',
+                encoding="utf-8",
+            )
+            loaded = AppConfig.load(cfg_path)
+            self.assertEqual(loaded.stream_url, "")
+            self.assertEqual(loaded.api_url, "")
+            self.assertEqual(loaded.baby_name, "")
+            self.assertEqual(loaded.nanit_cloud_email, "")
+            self.assertEqual(loaded.nanit_access_token, "")
+            self.assertEqual(loaded.nanit_refresh_token, "")
+            self.assertTrue(loaded.show_sensors)
+            self.assertTrue(loaded.always_on_top)
+            self.assertTrue(loaded.muted)
+            self.assertFalse(loaded.demo_mode)
+            self.assertFalse(loaded.skip_taskbar)
+            self.assertEqual(loaded.temperature_unit, "F")
+            self.assertAlmostEqual(loaded.volume, 0.7)
+            self.assertAlmostEqual(loaded.opacity, 1.0)
+            self.assertIsNone(loaded.window_x)
+            self.assertIsNone(loaded.window_y)
+            self.assertEqual(loaded.window_width, 440)
+            self.assertEqual(loaded.window_height, 280)
+            self.assertEqual(loaded.stale_timeout_sec, 10)
+            self.assertEqual(loaded.crop, CropRect(0.0, 0.0, 1.0, 1.0))
+
+            # Direct CropRect.clamped() also sanitizes non-finite and overflowing inputs
+            clamped = CropRect(
+                x=float("nan"), y=float("-inf"), w=float("inf"), h=float("nan")
+            ).clamped()
+            self.assertEqual(clamped, CropRect(0.0, 0.0, 1.0, 1.0))
+            huge_clamped = CropRect(x=10**400, y=0.0, w=10**400, h=1.0).clamped()
+            self.assertEqual(huge_clamped, CropRect(0.0, 0.0, 1.0, 1.0))
+
+            # Failed atomic write cleans up unique temporary files for both config and credentials
+            cfg = AppConfig(nanit_access_token="tok_a", nanit_refresh_token="tok_r")
+            with (
+                mock.patch("nanit_pip.config.Path.replace", side_effect=OSError("disk full")),
+                self.assertRaises(OSError),
+            ):
+                cfg.save(cfg_path)
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+
+            orig_replace = Path.replace
+
+            def _fail_creds_replace(self_path: Path, target: Any) -> Path:
+                if Path(target) == creds_path:
+                    raise OSError("disk full")
+                return orig_replace(self_path, target)
+
+            with (
+                mock.patch(
+                    "nanit_pip.config.Path.replace",
+                    autospec=True,
+                    side_effect=_fail_creds_replace,
+                ),
+                self.assertRaises(OSError),
+            ):
+                cfg.save(cfg_path)
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+
     def test_kwin_js_generation(self) -> None:
         js = _build_kwin_js(
             resource_class="io.github.nanit_pip",
@@ -226,6 +303,12 @@ class NanitPipTests(unittest.TestCase):
         rec.reportPosition("1420,84")
         rec.reportPosition("-50, 200.4")
         rec.reportPosition("invalid")
+        rec.reportPosition("inf, 10")
+        rec.reportPosition("10, -inf")
+        rec.reportPosition("nan, 20")
+        rec.reportPosition("1e30, 10")
+        rec.reportPosition("2147483648, 0")
+        rec.reportPosition("0, -2147483649")
         self.assertEqual(received, [(1420, 84), (-50, 200)])
 
     def test_kwin_graceful_when_qtdbus_unavailable(self) -> None:

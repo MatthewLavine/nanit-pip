@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import tempfile
 import uuid
@@ -49,6 +50,10 @@ DBUS_POS_PATH = "/NanitPip/Position"
 DBUS_POS_INTERFACE = "io.github.nanit_pip.Position"
 
 
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+
+
 @ClassInfo({"D-Bus Interface": DBUS_POS_INTERFACE})  # type: ignore[call-arg, operator]
 class KWinPositionReceiver(QObject):
     """Receives window (x, y) coordinates pushed back from KWin via callDBus."""
@@ -81,9 +86,15 @@ class KWinPositionReceiver(QObject):
         if len(parts) != 2:
             return
         try:
-            x = round(float(parts[0].strip()))
-            y = round(float(parts[1].strip()))
+            fx = float(parts[0].strip())
+            fy = float(parts[1].strip())
         except ValueError:
+            return
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return
+        x = round(fx)
+        y = round(fy)
+        if not (_INT32_MIN <= x <= _INT32_MAX and _INT32_MIN <= y <= _INT32_MAX):
             return
         self.position_received.emit(x, y)
 
