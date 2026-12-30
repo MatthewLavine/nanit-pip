@@ -164,6 +164,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Nanit PiP Settings")
         self.setMinimumWidth(460)
         self._reset_crop_requested = False
+        self._auth_modified = False
         self._nanit_email = config.nanit_cloud_email
         self._nanit_access_token = config.nanit_access_token
         self._nanit_refresh_token = config.nanit_refresh_token
@@ -313,6 +314,7 @@ class SettingsDialog(QDialog):
             self._nanit_access_token = ""
             self._nanit_refresh_token = ""
             self._nanit_baby_uid = ""
+            self._auth_modified = True
             self._refresh_nanit_auth_ui()
             return
         dlg = NanitLoginDialog(initial_email=self._nanit_email, parent=self)
@@ -321,6 +323,7 @@ class SettingsDialog(QDialog):
             self._nanit_access_token = dlg.access_token
             self._nanit_refresh_token = dlg.refresh_token
             self._nanit_baby_uid = ""
+            self._auth_modified = True
             self._refresh_nanit_auth_ui()
 
     def _on_reset_crop(self) -> None:
@@ -336,10 +339,11 @@ class SettingsDialog(QDialog):
         config.show_activity_indicators = self.show_activity_cb.isChecked()
         config.show_baby_name = self.show_baby_name_cb.isChecked()
         config.baby_name = self.baby_name_edit.text().strip()
-        config.nanit_cloud_email = self._nanit_email
-        config.nanit_access_token = self._nanit_access_token
-        config.nanit_refresh_token = self._nanit_refresh_token
-        config.nanit_baby_uid = self._nanit_baby_uid
+        if self._auth_modified:
+            config.nanit_cloud_email = self._nanit_email
+            config.nanit_access_token = self._nanit_access_token
+            config.nanit_refresh_token = self._nanit_refresh_token
+            config.nanit_baby_uid = self._nanit_baby_uid
         config.demo_mode = self.demo_cb.isChecked()
         config.always_on_top = self.always_on_top_cb.isChecked()
         config.on_all_desktops = self.all_desktops_cb.isChecked()
