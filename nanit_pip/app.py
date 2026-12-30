@@ -68,6 +68,8 @@ ACTIVITY_VISIBLE_SEC = 5 * 60.0
 ACTIVITY_PULSE_MAX_AGE_SEC = 150.0
 ACTIVITY_DEDUPE_SEC = 5.0
 ACTIVITY_MAX_FUTURE_SKEW_SEC = 60.0
+WALL_CLOCK_JUMP_SEC = 60.0
+RESUME_POLL_DELAY_MS = 5_000
 
 HUD_STYLE = """
 QFrame#HudBar {
@@ -343,6 +345,11 @@ class NanitPipWindow(QWidget):
         self._sleep_poller.baby_uid_resolved.connect(self._on_nanit_baby_uid_resolved)
         self._sleep_poller.baby_name_resolved.connect(self._on_nanit_baby_name_resolved)
         self._sleep_poller.auth_expired.connect(self._on_nanit_auth_expired)
+
+        self._last_overlay_tick_wall_ts: float = time.time()
+        self._resume_poll_timer = QTimer(self)
+        self._resume_poll_timer.setSingleShot(True)
+        self._resume_poll_timer.timeout.connect(self._on_resume_poll_timeout)
 
         self._sleep_tick_timer = QTimer(self)
         self._sleep_tick_timer.setInterval(15_000)
@@ -1001,6 +1008,7 @@ class NanitPipWindow(QWidget):
         )
 
     def _restart_sleep_polling(self) -> None:
+        self._resume_poll_timer.stop()
         self._sleep_poller.stop()
         self._sleep_poller_active = False
         self._seeded_activity_sources.discard("cloud")
@@ -1115,6 +1123,7 @@ class NanitPipWindow(QWidget):
         self._refresh_baby_name_badge()
 
     def _on_nanit_auth_expired(self, _reason: str) -> None:
+        self._resume_poll_timer.stop()
         self._config.nanit_access_token = ""
         self._config.nanit_refresh_token = ""
         self._config.save()
@@ -1135,8 +1144,21 @@ class NanitPipWindow(QWidget):
 
     # ------------------------------------------------------------------ Motion & sound activity
     def _on_overlay_tick(self) -> None:
+        now = time.time()
+        elapsed_wall = now - self._last_overlay_tick_wall_ts
+        self._last_overlay_tick_wall_ts = now
         self._refresh_sleep_badge()
         self._refresh_activity_badges()
+        if (
+            self._sleep_poller_active
+            and not self._quitting
+            and (elapsed_wall < 0.0 or elapsed_wall >= WALL_CLOCK_JUMP_SEC)
+        ):
+            self._resume_poll_timer.start(RESUME_POLL_DELAY_MS)
+
+    def _on_resume_poll_timeout(self) -> None:
+        if not self._quitting and self._sleep_poller_active:
+            self._sleep_poller.poll_now()
 
     def _latest_activity_timestamps(self) -> tuple[float | None, float | None]:
         latest_motion: float | None = None
@@ -1579,6 +1601,7 @@ class NanitPipWindow(QWidget):
         self._sensor_poller.stop()
         self._activity_poller.stop()
         self._sleep_poller.stop()
+        self._resume_poll_timer.stop()
         self._sleep_tick_timer.stop()
         self._watchdog_timer.stop()
         self._reconnect_timer.stop()

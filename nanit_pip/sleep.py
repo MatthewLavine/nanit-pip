@@ -30,6 +30,11 @@ MIN_SLEEP_SESSION_SEC = 5 * 60.0
 MIN_SURE_CONFIDENCE = 0.9
 INITIAL_EVENTS_LIMIT = 100
 FEED_LOOKBACK_SEC = 3600
+FEED_RESYNC_GAP_SEC = 15 * 60.0
+FULL_RESYNC_INTERVAL_SEC = 2 * 3600.0
+STALE_REPLY_AGE_SEC = 30.0
+GAP_RESYNC_RETRY_MS = 15_000
+MAX_FAST_RESYNC_RETRIES = 3
 
 _EVENT_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
 _MAX_UID_LENGTH = 64
@@ -221,11 +226,11 @@ def _order_event(event: SleepEvent) -> tuple[float, str]:
     return (event.timestamp, event.uid)
 
 
-def parse_activity_events(
+def _parse_activity_events_with_meta(
     payload: bytes | str,
     list_key: str = "events",
-) -> list[SleepEvent] | None:
-    """Parse Nanit /babies/{uid}/events or /feed JSON payload into sorted SleepEvents."""
+) -> tuple[list[SleepEvent], int, float | None] | None:
+    """Parse Nanit /events or /feed JSON into (events, raw row count, oldest raw timestamp)."""
     try:
         text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
         data = json.loads(text)
@@ -239,9 +244,13 @@ def parse_activity_events(
         return None
 
     events: list[SleepEvent] = []
+    oldest_raw_ts: float | None = None
     for row in rows:
         if not isinstance(row, dict):
             continue
+        timestamp = _unix_seconds(row.get("time"))
+        if timestamp is not None and (oldest_raw_ts is None or timestamp < oldest_raw_ts):
+            oldest_raw_ts = timestamp
         if (
             row.get("obsolete") is True
             or row.get("deleted_at") is not None
@@ -250,7 +259,6 @@ def parse_activity_events(
             continue
         uid = row.get("uid")
         key = _event_key(row.get("key"))
-        timestamp = _unix_seconds(row.get("time"))
         if not isinstance(uid, str) or not 0 < len(uid) <= _MAX_UID_LENGTH:
             continue
         if key is None or timestamp is None:
@@ -268,7 +276,16 @@ def parse_activity_events(
         )
 
     events.sort(key=_order_event)
-    return events
+    return (events, len(rows), oldest_raw_ts)
+
+
+def parse_activity_events(
+    payload: bytes | str,
+    list_key: str = "events",
+) -> list[SleepEvent] | None:
+    """Parse Nanit /babies/{uid}/events or /feed JSON payload into sorted SleepEvents."""
+    parsed = _parse_activity_events_with_meta(payload, list_key=list_key)
+    return None if parsed is None else parsed[0]
 
 
 def parse_babies_payload(payload: bytes | str) -> list[tuple[str, str]] | None:
@@ -589,6 +606,10 @@ class SleepPoller(QObject):
         self._timer.setInterval(interval_ms)
         self._timer.timeout.connect(self._poll_once)
 
+        self._resync_retry_timer = QTimer(self)
+        self._resync_retry_timer.setSingleShot(True)
+        self._resync_retry_timer.timeout.connect(self._on_resync_retry_timeout)
+
         self._access_token = ""
         self._refresh_token = ""
         self._baby_uid = ""
@@ -597,12 +618,23 @@ class SleepPoller(QObject):
         self._name_only_lookup = False
         self._sleep_log: dict[str, SleepEvent] = {}
         self._did_initial_events_fetch = False
+        self._last_sync_wall_ts: float | None = None
+        self._last_full_events_wall_ts: float | None = None
 
         self._active_reply: QNetworkReply | None = None
         self._active_kind = ""  # "refresh" | "babies" | "events" | "feed"
         self._active_feed_start: float | None = None
+        self._active_started_wall_ts: float = 0.0
+        self._active_started_mono: float = 0.0
         self._retried_after_refresh = False
         self._consecutive_refresh_failures = 0
+        self._fast_resync_retries = 0
+
+    def _reset_timeline_state(self) -> None:
+        self._sleep_log = {}
+        self._did_initial_events_fetch = False
+        self._last_sync_wall_ts = None
+        self._last_full_events_wall_ts = None
 
     def configure(
         self,
@@ -615,8 +647,7 @@ class SleepPoller(QObject):
         self.stop()
         clean_uid = baby_uid.strip()
         if clean_uid != self._baby_uid:
-            self._sleep_log = {}
-            self._did_initial_events_fetch = False
+            self._reset_timeline_state()
         self._access_token = access_token.strip()
         self._refresh_token = refresh_token.strip()
         self._baby_uid = clean_uid
@@ -625,16 +656,39 @@ class SleepPoller(QObject):
         self._name_only_lookup = False
         self._retried_after_refresh = False
         self._consecutive_refresh_failures = 0
+        self._fast_resync_retries = 0
 
         if not self._access_token and not self._refresh_token:
-            self._sleep_log = {}
-            self._did_initial_events_fetch = False
+            self._reset_timeline_state()
             self._did_babies_lookup = False
             self.status_updated.emit(None)
             return
 
         self._timer.start()
         self._poll_once()
+
+    def poll_now(self) -> None:
+        """Trigger an immediate poll if periodic polling is active."""
+        if not self._timer.isActive():
+            return
+        self._fast_resync_retries = 0
+        prev_reply = self._active_reply
+        self._poll_once()
+        if self._active_reply is not None and self._active_reply is not prev_reply:
+            self._timer.start()
+
+    def _on_resync_retry_timeout(self) -> None:
+        if self._timer.isActive():
+            self._poll_once()
+
+    def _maybe_schedule_fast_resync_retry(self) -> None:
+        if (
+            self._timer.isActive()
+            and self._fast_resync_retries < MAX_FAST_RESYNC_RETRIES
+            and self._needs_full_events_sync(time.time())
+        ):
+            self._fast_resync_retries += 1
+            self._resync_retry_timer.start(GAP_RESYNC_RETRY_MS)
 
     def request_baby_name(self) -> None:
         """Trigger a one-shot /babies lookup while periodic polling is active."""
@@ -653,23 +707,28 @@ class SleepPoller(QObject):
     ) -> None:
         """Run a one-shot /babies lookup without starting periodic sleep/activity polling."""
         self.stop()
+        clean_uid = baby_uid.strip()
+        if clean_uid != self._baby_uid:
+            self._reset_timeline_state()
         self._access_token = access_token.strip()
         self._refresh_token = refresh_token.strip()
-        self._baby_uid = baby_uid.strip()
+        self._baby_uid = clean_uid
         self._need_baby_name = True
         self._did_babies_lookup = False
         self._name_only_lookup = True
         self._retried_after_refresh = False
         self._consecutive_refresh_failures = 0
+        self._fast_resync_retries = 0
         if not self._access_token and not self._refresh_token:
+            self._reset_timeline_state()
             return
         self._poll_once()
 
-    def stop(self) -> None:
-        self._timer.stop()
+    def _abort_active_reply(self) -> None:
         self._active_kind = ""
         self._active_feed_start = None
-        self._consecutive_refresh_failures = 0
+        self._active_started_wall_ts = 0.0
+        self._active_started_mono = 0.0
         if self._active_reply is not None:
             reply = self._active_reply
             self._active_reply = None
@@ -680,9 +739,34 @@ class SleepPoller(QObject):
             reply.abort()
             reply.deleteLater()
 
+    def stop(self) -> None:
+        self._timer.stop()
+        self._resync_retry_timer.stop()
+        self._consecutive_refresh_failures = 0
+        self._fast_resync_retries = 0
+        self._abort_active_reply()
+
+    def _needs_full_events_sync(self, now: float) -> bool:
+        if not self._did_initial_events_fetch or not self._sleep_log:
+            return True
+        if self._last_sync_wall_ts is None:
+            return True
+        sync_gap = now - self._last_sync_wall_ts
+        if sync_gap < 0.0 or sync_gap >= FEED_RESYNC_GAP_SEC:
+            return True
+        if self._last_full_events_wall_ts is None:
+            return True
+        full_gap = now - self._last_full_events_wall_ts
+        return full_gap < 0.0 or full_gap >= FULL_RESYNC_INTERVAL_SEC
+
     def _poll_once(self, *, after_refresh: bool = False) -> None:
+        now = time.time()
         if self._active_reply is not None:
-            return
+            wall_age = abs(now - self._active_started_wall_ts)
+            mono_age = time.monotonic() - self._active_started_mono
+            if wall_age <= STALE_REPLY_AGE_SEC and mono_age <= STALE_REPLY_AGE_SEC:
+                return
+            self._abort_active_reply()
         if not after_refresh:
             self._retried_after_refresh = False
         if not self._access_token and not self._refresh_token:
@@ -696,29 +780,33 @@ class SleepPoller(QObject):
         if self._name_only_lookup:
             return
         safe_uid = quote(self._baby_uid, safe="")
-        if not self._did_initial_events_fetch or not self._sleep_log:
+        if self._needs_full_events_sync(now):
             url = f"{self._base_url}/babies/{safe_uid}/events?limit={INITIAL_EVENTS_LIMIT}"
             self._start_get("events", url)
             return
 
-        now = int(time.time())
-        start_ts = now - FEED_LOOKBACK_SEC
-        end_ts = now + 60
+        now_sec = int(now)
+        start_ts = now_sec - FEED_LOOKBACK_SEC
+        end_ts = now_sec + 60
         url = f"{self._base_url}/babies/{safe_uid}/feed?start={start_ts}&end={end_ts}"
         self._start_get("feed", url, feed_start=float(start_ts))
 
     def _start_get(self, kind: str, url: str, *, feed_start: float | None = None) -> None:
+        self._resync_retry_timer.stop()
         req = _make_nanit_request(url, access_token=self._access_token)
         reply = self._nam.get(req)
         self._active_reply = reply
         self._active_kind = kind
         self._active_feed_start = feed_start
+        self._active_started_wall_ts = time.time()
+        self._active_started_mono = time.monotonic()
         reply.finished.connect(self._on_reply_finished)
 
     def _start_refresh(self) -> None:
         if not self._refresh_token:
             self._handle_auth_expired("Nanit session expired — sign in again in Settings.")
             return
+        self._resync_retry_timer.stop()
         req = _make_nanit_request(
             f"{self._base_url}/tokens/refresh",
             access_token=self._access_token,
@@ -729,12 +817,15 @@ class SleepPoller(QObject):
         self._active_reply = reply
         self._active_kind = "refresh"
         self._active_feed_start = None
+        self._active_started_wall_ts = time.time()
+        self._active_started_mono = time.monotonic()
         reply.finished.connect(self._on_reply_finished)
 
     def _handle_auth_expired(self, message: str) -> None:
         self.stop()
         self._access_token = ""
         self._refresh_token = ""
+        self._reset_timeline_state()
         self.status_updated.emit(None)
         self.auth_expired.emit(message)
 
@@ -748,9 +839,12 @@ class SleepPoller(QObject):
         reply = sender
         kind = self._active_kind
         feed_start = self._active_feed_start
+        started_wall_ts = self._active_started_wall_ts
         self._active_reply = None
         self._active_kind = ""
         self._active_feed_start = None
+        self._active_started_wall_ts = 0.0
+        self._active_started_mono = 0.0
         try:
             status = _http_status(reply)
             raw = bytes(reply.readAll().data())
@@ -777,6 +871,8 @@ class SleepPoller(QObject):
                     self._did_babies_lookup = True
                     if not self._name_only_lookup:
                         self._poll_once()
+                elif kind in ("events", "feed"):
+                    self._maybe_schedule_fast_resync_retry()
                 return
 
             self._retried_after_refresh = False
@@ -803,18 +899,33 @@ class SleepPoller(QObject):
                 return
 
             list_key = "feed" if kind == "feed" else "events"
-            events = parse_activity_events(raw, list_key=list_key)
-            if events is None:
+            parsed = _parse_activity_events_with_meta(raw, list_key=list_key)
+            if parsed is None:
                 return
+            events, raw_count, oldest_raw_ts = parsed
             now = time.time()
+            sync_ts = started_wall_ts if started_wall_ts > 0.0 else now
+            prev_sync_ts = self._last_sync_wall_ts
+            unbridged_gap = (
+                kind == "events"
+                and prev_sync_ts is not None
+                and (sync_ts - prev_sync_ts) >= FEED_RESYNC_GAP_SEC
+                and raw_count >= INITIAL_EVENTS_LIMIT
+                and (oldest_raw_ts is None or oldest_raw_ts > prev_sync_ts)
+            )
+            base_log = {} if unbridged_gap else self._sleep_log
             self._sleep_log = update_sleep_log(
-                self._sleep_log,
+                base_log,
                 events,
                 now=now,
                 complete_after=feed_start if kind == "feed" else None,
             )
+            self._last_sync_wall_ts = sync_ts
+            self._fast_resync_retries = 0
+            self._resync_retry_timer.stop()
             if kind == "events":
                 self._did_initial_events_fetch = True
+                self._last_full_events_wall_ts = sync_ts
             self.status_updated.emit(sleep_status_from_log(self._sleep_log.values(), now_ts=now))
             motion_ts, sound_ts = extract_latest_activity(events)
             self.activity_updated.emit(motion_ts, sound_ts)
@@ -826,6 +937,7 @@ class SleepPoller(QObject):
         self._consecutive_refresh_failures += 1
         if self._consecutive_refresh_failures >= 3:
             self.status_updated.emit(None)
+        self._maybe_schedule_fast_resync_retry()
 
     def _handle_refresh_response(
         self,
