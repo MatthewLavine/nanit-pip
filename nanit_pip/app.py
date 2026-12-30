@@ -205,6 +205,7 @@ class NanitPipWindow(QWidget):
         self._canvas.context_menu_requested.connect(self._show_context_menu)
         self._canvas.resize_started.connect(self._on_canvas_resize_started)
         self._canvas.move_started.connect(self._on_canvas_move_started)
+        self._canvas.window_drag_finished.connect(self._on_canvas_window_drag_finished)
         self._canvas.pointer_activity.connect(self._on_canvas_pointer_activity)
         root.addWidget(self._canvas)
 
@@ -565,7 +566,7 @@ class NanitPipWindow(QWidget):
             self._pos_query_timer.start(150)
 
     def _capture_window_position(self) -> None:
-        if not self.isVisible() or self._canvas.is_crop_mode():
+        if not self.isVisible() or self._canvas.is_crop_mode() or self._canvas.is_window_dragging():
             return
         if self._kwin_available:
             request_window_position(
@@ -1602,10 +1603,21 @@ class NanitPipWindow(QWidget):
             self._config.window_height = self.height()
             self._config.save()
 
+    def _on_canvas_window_drag_finished(self, mode: str) -> None:
+        if self._quitting or self._canvas.is_crop_mode():
+            return
+        if mode == "resize":
+            if self._config.lock_aspect_ratio:
+                self._snap_window_to_aspect()
+            self._resize_save_timer.start(150)
+        if self._awaiting_move_finish or mode == "move":
+            self._awaiting_move_finish = False
+            self._pos_query_timer.start(150)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._position_huds()
-        if not self._snapping_aspect:
+        if not self._snapping_aspect and not self._canvas.is_window_dragging():
             if self._config.lock_aspect_ratio and not self._canvas.is_crop_mode():
                 self._aspect_snap_timer.start(100)
             self._resize_save_timer.start(450)
@@ -1617,6 +1629,8 @@ class NanitPipWindow(QWidget):
     def leaveEvent(self, event: QEvent) -> None:
         super().leaveEvent(event)
         self._hud_hide_timer.start(900)
+        if self._canvas.is_window_dragging():
+            return
         if self._awaiting_move_finish:
             self._awaiting_move_finish = False
             self._pos_query_timer.start(150)
@@ -1626,7 +1640,12 @@ class NanitPipWindow(QWidget):
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
-        if not self._kwin_available and self.isVisible() and not self._canvas.is_crop_mode():
+        if (
+            not self._kwin_available
+            and self.isVisible()
+            and not self._canvas.is_crop_mode()
+            and not self._canvas.is_window_dragging()
+        ):
             self._pos_query_timer.start(350)
 
     def showEvent(self, event) -> None:

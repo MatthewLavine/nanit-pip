@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -10,9 +11,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_FFMPEG_DISABLE_ENCODER_PROBE", "1")
 
 from PySide6.QtCore import QCoreApplication, QEvent, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QFocusEvent, QHideEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
+from nanit_pip.app import NanitPipWindow
+from nanit_pip.config import AppConfig
 from nanit_pip.video_canvas import VideoCanvas
 
 
@@ -34,11 +37,29 @@ def _make_mouse_event(
 
 
 class VideoCanvasDragFallbackTests(unittest.TestCase):
+    _tmp_xdg: tempfile.TemporaryDirectory[str]
+    _prev_xdg: str | None
     _app: QCoreApplication
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls._tmp_xdg = tempfile.TemporaryDirectory()
+        cls._prev_xdg = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = cls._tmp_xdg.name
         cls._app = QApplication.instance() or QApplication([])
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._prev_xdg is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = cls._prev_xdg
+        cls._tmp_xdg.cleanup()
+
+    def setUp(self) -> None:
+        kwin_patch = mock.patch("nanit_pip.app.is_kwin_available", return_value=False)
+        kwin_patch.start()
+        self.addCleanup(kwin_patch.stop)
 
     def _make_host(self) -> tuple[QWidget, VideoCanvas]:
         host = QWidget()
@@ -55,12 +76,16 @@ class VideoCanvasDragFallbackTests(unittest.TestCase):
         self.addCleanup(host.close)
         return host, canvas
 
-    def test_manual_move_fallback_when_system_move_unsupported(self) -> None:
+    def test_manual_move_fallback_and_pointer_activity_suppression(self) -> None:
         host, canvas = self._make_host()
         win_handle = host.windowHandle()
         assert win_handle is not None
         moved_signals: list[bool] = []
+        finished_modes: list[str] = []
+        pointer_events: list[bool] = []
         canvas.move_started.connect(lambda: moved_signals.append(True))
+        canvas.window_drag_finished.connect(finished_modes.append)
+        canvas.pointer_activity.connect(lambda: pointer_events.append(True))
 
         with mock.patch.object(win_handle, "startSystemMove", return_value=False):
             press = _make_mouse_event(
@@ -72,29 +97,32 @@ class VideoCanvasDragFallbackTests(unittest.TestCase):
             )
             canvas.mousePressEvent(press)
             self.assertEqual(moved_signals, [True])
-            self.assertEqual(canvas._window_drag_mode, "move")
+            self.assertTrue(canvas.is_window_dragging())
 
+            # Negative multi-monitor & fractional HiDPI delta; pointer_activity stays quiet mid-drag
             move = _make_mouse_event(
                 QEvent.Type.MouseMove,
-                QPointF(240.0, 175.0),
-                QPointF(340.0, 275.0),
+                QPointF(40.2, 24.8),
+                QPointF(-20.4, 24.6),
                 Qt.MouseButton.NoButton,
                 Qt.MouseButton.LeftButton,
             )
             canvas.mouseMoveEvent(move)
-            self.assertEqual((host.x(), host.y()), (140, 125))
+            self.assertEqual((host.x(), host.y()), (-220, -125))
+            self.assertEqual(pointer_events, [])
 
             release = _make_mouse_event(
                 QEvent.Type.MouseButtonRelease,
-                QPointF(240.0, 175.0),
-                QPointF(340.0, 275.0),
+                QPointF(40.2, 24.8),
+                QPointF(-20.4, 24.6),
                 Qt.MouseButton.LeftButton,
                 Qt.MouseButton.NoButton,
             )
             canvas.mouseReleaseEvent(release)
-            self.assertIsNone(canvas._window_drag_mode)
+            self.assertFalse(canvas.is_window_dragging())
+            self.assertEqual(finished_modes, ["move"])
 
-    def test_manual_resize_fallback_respects_edges_and_min_max_bounds(self) -> None:
+    def test_manual_resize_fallback_edges_corners_and_min_max_clamping(self) -> None:
         host, canvas = self._make_host()
         win_handle = host.windowHandle()
         assert win_handle is not None
@@ -102,68 +130,216 @@ class VideoCanvasDragFallbackTests(unittest.TestCase):
         canvas.resize_started.connect(resize_edges.append)
 
         with mock.patch.object(win_handle, "startSystemResize", return_value=False):
-            # Bottom-right corner drag grows window, clamped to max (800x600)
-            press_br = _make_mouse_event(
-                QEvent.Type.MouseButtonPress,
-                QPointF(398.0, 298.0),
-                QPointF(498.0, 398.0),
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.LeftButton,
+            # 1. Bottom-right drag exceeds max -> clamped to 800x600
+            canvas.mousePressEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(398.0, 298.0),
+                    QPointF(498.0, 398.0),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
             )
-            canvas.mousePressEvent(press_br)
             self.assertEqual(resize_edges[-1], Qt.Edge.RightEdge | Qt.Edge.BottomEdge)
-            self.assertEqual(canvas._window_drag_mode, "resize")
-
-            move_br = _make_mouse_event(
-                QEvent.Type.MouseMove,
-                QPointF(450.0, 340.0),
-                QPointF(550.0, 440.0),
-                Qt.MouseButton.NoButton,
-                Qt.MouseButton.LeftButton,
+            canvas.mouseMoveEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseMove,
+                    QPointF(950.0, 850.0),
+                    QPointF(1050.0, 950.0),
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.LeftButton,
+                )
             )
-            canvas.mouseMoveEvent(move_br)
             self.assertEqual(
                 (host.x(), host.y(), host.width(), host.height()),
-                (100, 100, 452, 342),
+                (100, 100, 800, 600),
+            )
+            canvas.mouseReleaseEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonRelease,
+                    QPointF(950.0, 850.0),
+                    QPointF(1050.0, 950.0),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                )
             )
 
-            release_br = _make_mouse_event(
-                QEvent.Type.MouseButtonRelease,
-                QPointF(450.0, 340.0),
-                QPointF(550.0, 440.0),
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.NoButton,
-            )
-            canvas.mouseReleaseEvent(release_br)
-
-            # Top-left corner drag shrinks window, anchoring bottom-right and clamping to min size
+            # 2. Top-left drag shrinks to min (200x140) and expands to max (800x600) with
+            #    bottom-right anchored at (500, 400)
             host.setGeometry(100, 100, 400, 300)
             self._app.processEvents()
-            press_tl = _make_mouse_event(
-                QEvent.Type.MouseButtonPress,
-                QPointF(2.0, 2.0),
-                QPointF(102.0, 102.0),
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.LeftButton,
+            canvas.mousePressEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(2.0, 2.0),
+                    QPointF(102.0, 102.0),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
             )
-            canvas.mousePressEvent(press_tl)
-            move_tl = _make_mouse_event(
-                QEvent.Type.MouseMove,
-                QPointF(300.0, 300.0),
-                QPointF(402.0, 402.0),
-                Qt.MouseButton.NoButton,
-                Qt.MouseButton.LeftButton,
+            canvas.mouseMoveEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseMove,
+                    QPointF(300.0, 300.0),
+                    QPointF(402.0, 402.0),
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.LeftButton,
+                )
             )
-            canvas.mouseMoveEvent(move_tl)
-            # Right/bottom stayed anchored at (500, 400); clamped to min 200x140 -> (300, 260)
             self.assertEqual(
                 (host.x(), host.y(), host.width(), host.height()),
                 (300, 260, 200, 140),
             )
+            canvas.mouseMoveEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseMove,
+                    QPointF(-500.0, -500.0),
+                    QPointF(-498.0, -498.0),
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            self.assertEqual(
+                (host.x(), host.y(), host.width(), host.height()),
+                (-300, -200, 800, 600),
+            )
+            canvas.mouseReleaseEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonRelease,
+                    QPointF(-500.0, -500.0),
+                    QPointF(-498.0, -498.0),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                )
+            )
 
-            # Crop mode clears any active manual window drag
-            canvas.set_crop_mode(True)
-            self.assertIsNone(canvas._window_drag_mode)
+            # 3. Single-edge RightEdge and TopRight corner drags
+            host.setGeometry(100, 100, 400, 300)
+            self._app.processEvents()
+            canvas.mousePressEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(398.0, 150.0),
+                    QPointF(498.0, 250.0),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            canvas.mouseMoveEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseMove,
+                    QPointF(448.0, 190.0),
+                    QPointF(548.0, 290.0),
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            self.assertEqual(
+                (host.x(), host.y(), host.width(), host.height()),
+                (100, 100, 450, 300),
+            )
+            canvas.mouseReleaseEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonRelease,
+                    QPointF(448.0, 190.0),
+                    QPointF(548.0, 290.0),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                )
+            )
+
+    def test_drag_cancellation_and_window_handle_none_fallback(self) -> None:
+        host, canvas = self._make_host()
+        win_handle = host.windowHandle()
+        assert win_handle is not None
+        double_clicks: list[bool] = []
+        canvas.double_clicked.connect(lambda: double_clicks.append(True))
+
+        def _arm_move() -> None:
+            with mock.patch.object(win_handle, "startSystemMove", return_value=False):
+                canvas.mousePressEvent(
+                    _make_mouse_event(
+                        QEvent.Type.MouseButtonPress,
+                        QPointF(200.0, 150.0),
+                        QPointF(300.0, 250.0),
+                        Qt.MouseButton.LeftButton,
+                        Qt.MouseButton.LeftButton,
+                    )
+                )
+            self.assertTrue(canvas.is_window_dragging())
+
+        # Button released outside window (mouseMoveEvent without LeftButton)
+        _arm_move()
+        canvas.mouseMoveEvent(
+            _make_mouse_event(
+                QEvent.Type.MouseMove,
+                QPointF(210.0, 150.0),
+                QPointF(310.0, 250.0),
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+            )
+        )
+        self.assertFalse(canvas.is_window_dragging())
+
+        # Right-click cancels active drag
+        _arm_move()
+        canvas.mousePressEvent(
+            _make_mouse_event(
+                QEvent.Type.MouseButtonPress,
+                QPointF(200.0, 150.0),
+                QPointF(300.0, 250.0),
+                Qt.MouseButton.RightButton,
+                Qt.MouseButton.RightButton,
+            )
+        )
+        self.assertFalse(canvas.is_window_dragging())
+
+        # Double-click cancels drag and emits double_clicked
+        _arm_move()
+        canvas.mouseDoubleClickEvent(
+            _make_mouse_event(
+                QEvent.Type.MouseButtonDblClick,
+                QPointF(200.0, 150.0),
+                QPointF(300.0, 250.0),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+            )
+        )
+        self.assertFalse(canvas.is_window_dragging())
+        self.assertEqual(double_clicks, [True])
+
+        # Focus out, deactivation, hide, and crop mode all cancel drag
+        _arm_move()
+        canvas.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+        self.assertFalse(canvas.is_window_dragging())
+
+        _arm_move()
+        with mock.patch.object(canvas, "isActiveWindow", return_value=False):
+            canvas.changeEvent(QEvent(QEvent.Type.ActivationChange))
+        self.assertFalse(canvas.is_window_dragging())
+
+        _arm_move()
+        canvas.hideEvent(QHideEvent())
+        self.assertFalse(canvas.is_window_dragging())
+
+        _arm_move()
+        canvas.set_crop_mode(True)
+        self.assertFalse(canvas.is_window_dragging())
+        canvas.set_crop_mode(False)
+
+        # Fallback works even when windowHandle() is None
+        with mock.patch.object(host, "windowHandle", return_value=None):
+            canvas.mousePressEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(200.0, 150.0),
+                    QPointF(300.0, 250.0),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            self.assertTrue(canvas.is_window_dragging())
+            canvas._end_window_drag()
 
     def test_native_system_drag_does_not_arm_manual_fallback(self) -> None:
         host, canvas = self._make_host()
@@ -171,26 +347,88 @@ class VideoCanvasDragFallbackTests(unittest.TestCase):
         assert win_handle is not None
 
         with mock.patch.object(win_handle, "startSystemResize", return_value=True):
-            press = _make_mouse_event(
-                QEvent.Type.MouseButtonPress,
-                QPointF(398.0, 150.0),
-                QPointF(498.0, 250.0),
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.LeftButton,
+            canvas.mousePressEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(398.0, 150.0),
+                    QPointF(498.0, 250.0),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
             )
-            canvas.mousePressEvent(press)
-            self.assertIsNone(canvas._window_drag_mode)
+            self.assertFalse(canvas.is_window_dragging())
 
         with mock.patch.object(win_handle, "startSystemMove", return_value=True):
-            press = _make_mouse_event(
-                QEvent.Type.MouseButtonPress,
-                QPointF(200.0, 150.0),
-                QPointF(300.0, 250.0),
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.LeftButton,
+            canvas.mousePressEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(200.0, 150.0),
+                    QPointF(300.0, 250.0),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
             )
-            canvas.mousePressEvent(press)
-            self.assertIsNone(canvas._window_drag_mode)
+            self.assertFalse(canvas.is_window_dragging())
+
+    def test_window_defers_aspect_snap_and_position_save_until_manual_drag_ends(self) -> None:
+        cfg = AppConfig(
+            demo_mode=True,
+            lock_aspect_ratio=True,
+            show_sensors=False,
+            window_width=440,
+            window_height=248,
+        )
+        win = NanitPipWindow(cfg)
+        self.addCleanup(win.close)
+        win.show()
+        self._app.processEvents()
+        win._aspect_snap_timer.stop()
+        win._resize_save_timer.stop()
+        win._pos_query_timer.stop()
+
+        win_handle = win.windowHandle()
+        assert win_handle is not None
+        with mock.patch.object(win_handle, "startSystemResize", return_value=False):
+            w = win.width()
+            h = win.height()
+            win._canvas.mousePressEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(float(w - 2), float(h // 2)),
+                    QPointF(float(win.x() + w - 2), float(win.y() + h // 2)),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            win._canvas.mouseMoveEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseMove,
+                    QPointF(float(w + 60), float(h // 2)),
+                    QPointF(float(win.x() + w + 60), float(win.y() + h // 2)),
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            self._app.processEvents()
+            # Mid-drag: aspect snap and resize persistence timers must NOT arm
+            self.assertFalse(win._aspect_snap_timer.isActive())
+            self.assertFalse(win._resize_save_timer.isActive())
+            self.assertEqual(win._last_resize_edges, Qt.Edge.RightEdge)
+
+            # On release: snaps cleanly using the dragged width and schedules save
+            dragged_w = win.width()
+            win._canvas.mouseReleaseEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonRelease,
+                    QPointF(float(w + 60), float(h // 2)),
+                    QPointF(float(win.x() + w + 60), float(win.y() + h // 2)),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                )
+            )
+            self.assertEqual(win.width(), dragged_w)
+            self.assertAlmostEqual(win.width() / win.height(), 960 / 540, delta=0.03)
+            self.assertTrue(win._resize_save_timer.isActive())
 
 
 if __name__ == "__main__":
