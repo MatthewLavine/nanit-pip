@@ -73,7 +73,7 @@ class SleepResyncTests(unittest.TestCase):
         t_put = now_ts - int(9.9 * 3600)
         t_removed = t_put + 126
         t_woke = now_ts - int(2.2 * 3600)
-        t_asleep = now_ts - int(107 * 60)
+        t_asleep = now_ts - 107 * 60
 
         state: dict[str, Any] = {
             "events": [
@@ -83,19 +83,23 @@ class SleepResyncTests(unittest.TestCase):
             "require_v2": False,
             "requests": [],
             "events_status": 200,
+            "events_raw": None,
+            "feed_status": 200,
         }
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-            def _send_json(self, code: int, body: dict[str, Any]) -> None:
-                raw = json.dumps(body).encode("utf-8")
+            def _send_raw(self, code: int, raw: bytes) -> None:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def _send_json(self, code: int, body: dict[str, Any]) -> None:
+                self._send_raw(code, json.dumps(body).encode("utf-8"))
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -116,12 +120,18 @@ class SleepResyncTests(unittest.TestCase):
                     self._send_json(401, {"error": "Token expired"})
                     return
                 if self.path.startswith("/babies/baby_1/events"):
+                    if state["events_raw"] is not None:
+                        self._send_raw(200, state["events_raw"])
+                        return
                     if state["events_status"] != 200:
                         self._send_json(state["events_status"], {"error": "Transient error"})
                         return
                     self._send_json(200, {"events": state["events"]})
                     return
                 if self.path.startswith("/babies/baby_1/feed"):
+                    if state["feed_status"] != 200:
+                        self._send_json(state["feed_status"], {"error": "Transient feed error"})
+                        return
                     self._send_json(200, {"feed": state["feed"]})
                     return
                 self._send_json(404, {"error": "Not found"})
@@ -150,6 +160,18 @@ class SleepResyncTests(unittest.TestCase):
         self._wait_until(lambda: len(statuses) == 2)
         self.assertEqual(state["requests"][-1], ("GET", "/babies/baby_1/feed"))
 
+        # 2b. A pre-suspend in-flight /feed failing on resume schedules a fast resync retry
+        state["feed_status"] = 503
+        poller._poll_once()
+        self.assertEqual(poller._active_kind, "feed")
+        poller._last_sync_wall_ts = time.time() - 9.5 * 3600.0
+        self._wait_until(lambda: poller._active_reply is None)
+        self.assertTrue(poller._resync_retry_timer.isActive())
+        self.assertEqual(poller._fast_resync_retries, 1)
+        state["feed_status"] = 200
+        poller._fast_resync_retries = 0
+        poller._resync_retry_timer.stop()
+
         # 3. Simulate overnight suspend (> FEED_RESYNC_GAP_SEC), expired access token,
         #    and overnight events older than 1h so /feed returns [].
         state["events"] = [
@@ -161,7 +183,7 @@ class SleepResyncTests(unittest.TestCase):
         state["feed"] = []
         state["require_v2"] = True
         state["events_status"] = 503
-        poller._last_sync_wall_ts = time.time() - (9.5 * 3600.0)
+        poller._last_sync_wall_ts = time.time() - 9.5 * 3600.0
         reqs_before = len(state["requests"])
 
         # First post-resume poll refreshes token then fails with 503 -> arms bounded fast retry
@@ -181,10 +203,20 @@ class SleepResyncTests(unittest.TestCase):
         self.assertTrue(poller._resync_retry_timer.isActive())
         self.assertEqual(poller._fast_resync_retries, 1)
 
-        # Bounded fast retries stop arming once MAX_FAST_RESYNC_RETRIES is reached
+        # Dispatching a new poll cancels any previously armed retry timer before hitting a
+        # non-re-arming path (unparseable HTTP 200 body), leaving the timer inactive.
+        state["events_raw"] = b"not-json"
+        poller._poll_once()
+        self.assertFalse(poller._resync_retry_timer.isActive())
+        self._wait_until(lambda: poller._active_reply is None)
+        self.assertFalse(poller._resync_retry_timer.isActive())
+        state["events_raw"] = None
+
+        # Bounded fast retries stop arming once MAX_FAST_RESYNC_RETRIES is reached without
+        # needing manual timer stops between polls.
         for _ in range(MAX_FAST_RESYNC_RETRIES):
-            poller._resync_retry_timer.stop()
             poller._poll_once()
+            self.assertFalse(poller._resync_retry_timer.isActive())
             self._wait_until(lambda: poller._active_reply is None)
         self.assertEqual(poller._fast_resync_retries, MAX_FAST_RESYNC_RETRIES)
         self.assertFalse(poller._resync_retry_timer.isActive())
@@ -207,11 +239,9 @@ class SleepResyncTests(unittest.TestCase):
         self.assertEqual(statuses[-1].event_uid, "e_asleep")
         self.assertEqual(statuses[-1].format_badge(now_ts=float(now_ts)), "Asleep 1h 47m")
 
-    def test_unbridged_gap_truncation_clears_stale_status_while_periodic_preserves_anchor(
-        self,
-    ) -> None:
+    def test_unbridged_gap_truncation_and_boundary_cases(self) -> None:
         now_ts = int(time.time())
-        t_old_sleep = now_ts - int(10 * 3600)
+        t_old_sleep = now_ts - 10 * 3600
         motion_flood = [
             {"uid": f"m_{i}", "key": "MOTION", "time": now_ts - 3600 + i * 30}
             for i in range(INITIAL_EVENTS_LIMIT)
@@ -268,10 +298,37 @@ class SleepResyncTests(unittest.TestCase):
         assert statuses[-1] is not None
         self.assertEqual(statuses[-1].event_uid, "e_old")
 
-        # 2. Gap-triggered resync where 100 events don't reach prev_sync_ts drops stale pre-gap log
-        poller._last_sync_wall_ts = float(now_ts - int(8 * 3600))
+        # 2. Gap resync with < INITIAL_EVENTS_LIMIT rows is not truncated -> preserves prior anchor
+        state["events"] = motion_flood[:-1]
+        poller._last_sync_wall_ts = float(now_ts - 8 * 3600)
         poller._poll_once()
         self._wait_until(lambda: len(statuses) == 3)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].event_uid, "e_old")
+
+        # 3. Gap resync with 100 rows whose oldest raw row is hidden/obsolete and <= prev_sync_ts
+        #    still bridges prev_sync_ts -> preserves prior anchor.
+        bridged_with_hidden_oldest = [
+            {
+                "uid": "m_bridge",
+                "key": "MOTION",
+                "time": now_ts - 9 * 3600,
+                "is_hidden": True,
+            },
+            *motion_flood[1:],
+        ]
+        state["events"] = bridged_with_hidden_oldest
+        poller._last_sync_wall_ts = float(now_ts - 8 * 3600)
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 4)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].event_uid, "e_old")
+
+        # 4. Gap resync where all 100 raw rows are newer than prev_sync_ts drops stale pre-gap log
+        state["events"] = motion_flood
+        poller._last_sync_wall_ts = float(now_ts - 8 * 3600)
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 5)
         self.assertIsNone(statuses[-1])
         self.assertEqual(poller._sleep_log, {})
 
@@ -361,7 +418,7 @@ class SleepResyncTests(unittest.TestCase):
         self._wait_until(lambda: len(statuses) == 5)
         self.assertEqual(state["paths"][-1], "/babies/baby_1/events")
 
-    def test_stale_inflight_reply_is_aborted_on_resume_poll(self) -> None:
+    def test_stale_inflight_reply_is_aborted_on_wall_and_monotonic_age(self) -> None:
         now_ts = int(time.time())
         feed_started = threading.Event()
         release_feed = threading.Event()
@@ -426,7 +483,7 @@ class SleepResyncTests(unittest.TestCase):
             timer_start.assert_not_called()
         self.assertIs(poller._active_reply, in_flight)
 
-        # Age the reply past STALE_REPLY_AGE_SEC (as if OS suspended mid-request) -> aborted
+        # 1. Wall-clock age past STALE_REPLY_AGE_SEC (OS suspended mid-request) -> aborted
         poller._active_started_wall_ts = time.time() - STALE_REPLY_AGE_SEC - 10.0
         poller._last_sync_wall_ts = time.time() - FEED_RESYNC_GAP_SEC - 10.0
         with mock.patch.object(poller._timer, "start") as timer_start:
@@ -436,15 +493,44 @@ class SleepResyncTests(unittest.TestCase):
         self._wait_until(lambda: len(statuses) == 2 and poller._active_reply is None)
         self.assertEqual(paths[-1], "/babies/baby_1/events")
 
+        # 2. Monotonic age past STALE_REPLY_AGE_SEC (even with fresh wall ts) -> aborted
+        feed_started.clear()
+        poller._poll_once()
+        self.assertTrue(feed_started.wait(timeout=2.0))
+        in_flight2 = poller._active_reply
+        self.assertIsNotNone(in_flight2)
+        poller._active_started_wall_ts = time.time()
+        poller._active_started_mono = time.monotonic() - STALE_REPLY_AGE_SEC - 10.0
+        poller._last_sync_wall_ts = time.time() - FEED_RESYNC_GAP_SEC - 10.0
+        poller.poll_now()
+        self.assertIsNot(poller._active_reply, in_flight2)
+        self._wait_until(lambda: len(statuses) == 3 and poller._active_reply is None)
+        self.assertEqual(paths[-1], "/babies/baby_1/events")
+
         release_feed.set()
 
-    def test_poll_now_guards_auth_expiry_name_switch_and_window_resume_trigger(self) -> None:
-        # 1. poll_now() is a no-op when inactive or in fetch_baby_name_once() mode
+    def test_poll_now_retry_helpers_auth_expiry_and_window_resume_trigger(self) -> None:
+        # 1. poll_now() and _on_resync_retry_timeout() are no-ops when inactive
         poller = SleepPoller(interval_ms=60_000, base_url="http://127.0.0.1:1")
         self.addCleanup(poller.stop)
         with mock.patch.object(poller, "_poll_once") as poll_mock:
             poller.poll_now()
+            poller._on_resync_retry_timeout()
             poll_mock.assert_not_called()
+
+        # When timer is active, _on_resync_retry_timeout() triggers _poll_once() and
+        # _record_transient_refresh_failure() arms bounded fast retries while resync is needed.
+        poller._timer.start()
+        with mock.patch.object(poller, "_poll_once") as poll_mock:
+            poller._on_resync_retry_timeout()
+            poll_mock.assert_called_once_with()
+
+        poller._did_initial_events_fetch = False
+        poller._fast_resync_retries = 0
+        poller._record_transient_refresh_failure()
+        self.assertTrue(poller._resync_retry_timer.isActive())
+        self.assertEqual(poller._fast_resync_retries, 1)
+        poller.stop()
 
         # Switching baby_uid via fetch_baby_name_once() resets cached timeline state
         poller._baby_uid = "baby_a"

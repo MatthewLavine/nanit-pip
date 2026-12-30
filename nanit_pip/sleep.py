@@ -226,11 +226,11 @@ def _order_event(event: SleepEvent) -> tuple[float, str]:
     return (event.timestamp, event.uid)
 
 
-def _parse_activity_events_with_count(
+def _parse_activity_events_with_meta(
     payload: bytes | str,
     list_key: str = "events",
-) -> tuple[list[SleepEvent], int] | None:
-    """Parse Nanit /events or /feed JSON into (sorted SleepEvents, raw row count)."""
+) -> tuple[list[SleepEvent], int, float | None] | None:
+    """Parse Nanit /events or /feed JSON into (events, raw row count, oldest raw timestamp)."""
     try:
         text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
         data = json.loads(text)
@@ -244,9 +244,13 @@ def _parse_activity_events_with_count(
         return None
 
     events: list[SleepEvent] = []
+    oldest_raw_ts: float | None = None
     for row in rows:
         if not isinstance(row, dict):
             continue
+        timestamp = _unix_seconds(row.get("time"))
+        if timestamp is not None and (oldest_raw_ts is None or timestamp < oldest_raw_ts):
+            oldest_raw_ts = timestamp
         if (
             row.get("obsolete") is True
             or row.get("deleted_at") is not None
@@ -255,7 +259,6 @@ def _parse_activity_events_with_count(
             continue
         uid = row.get("uid")
         key = _event_key(row.get("key"))
-        timestamp = _unix_seconds(row.get("time"))
         if not isinstance(uid, str) or not 0 < len(uid) <= _MAX_UID_LENGTH:
             continue
         if key is None or timestamp is None:
@@ -273,7 +276,7 @@ def _parse_activity_events_with_count(
         )
 
     events.sort(key=_order_event)
-    return (events, len(rows))
+    return (events, len(rows), oldest_raw_ts)
 
 
 def parse_activity_events(
@@ -281,7 +284,7 @@ def parse_activity_events(
     list_key: str = "events",
 ) -> list[SleepEvent] | None:
     """Parse Nanit /babies/{uid}/events or /feed JSON payload into sorted SleepEvents."""
-    parsed = _parse_activity_events_with_count(payload, list_key=list_key)
+    parsed = _parse_activity_events_with_meta(payload, list_key=list_key)
     return None if parsed is None else parsed[0]
 
 
@@ -789,6 +792,7 @@ class SleepPoller(QObject):
         self._start_get("feed", url, feed_start=float(start_ts))
 
     def _start_get(self, kind: str, url: str, *, feed_start: float | None = None) -> None:
+        self._resync_retry_timer.stop()
         req = _make_nanit_request(url, access_token=self._access_token)
         reply = self._nam.get(req)
         self._active_reply = reply
@@ -802,6 +806,7 @@ class SleepPoller(QObject):
         if not self._refresh_token:
             self._handle_auth_expired("Nanit session expired — sign in again in Settings.")
             return
+        self._resync_retry_timer.stop()
         req = _make_nanit_request(
             f"{self._base_url}/tokens/refresh",
             access_token=self._access_token,
@@ -866,7 +871,7 @@ class SleepPoller(QObject):
                     self._did_babies_lookup = True
                     if not self._name_only_lookup:
                         self._poll_once()
-                elif kind == "events":
+                elif kind in ("events", "feed"):
                     self._maybe_schedule_fast_resync_retry()
                 return
 
@@ -894,10 +899,10 @@ class SleepPoller(QObject):
                 return
 
             list_key = "feed" if kind == "feed" else "events"
-            parsed = _parse_activity_events_with_count(raw, list_key=list_key)
+            parsed = _parse_activity_events_with_meta(raw, list_key=list_key)
             if parsed is None:
                 return
-            events, raw_count = parsed
+            events, raw_count, oldest_raw_ts = parsed
             now = time.time()
             sync_ts = started_wall_ts if started_wall_ts > 0.0 else now
             prev_sync_ts = self._last_sync_wall_ts
@@ -906,7 +911,7 @@ class SleepPoller(QObject):
                 and prev_sync_ts is not None
                 and (sync_ts - prev_sync_ts) >= FEED_RESYNC_GAP_SEC
                 and raw_count >= INITIAL_EVENTS_LIMIT
-                and (not events or min(ev.timestamp for ev in events) > prev_sync_ts)
+                and (oldest_raw_ts is None or oldest_raw_ts > prev_sync_ts)
             )
             base_log = {} if unbridged_gap else self._sleep_log
             self._sleep_log = update_sleep_log(
