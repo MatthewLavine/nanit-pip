@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QPointF, QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -48,6 +48,7 @@ from .kwin import (
     KWinPositionReceiver,
     apply_window_state,
     arm_window_placement,
+    cleanup_pending_scripts,
     is_kwin_available,
     request_window_position,
     set_blur_behind,
@@ -156,6 +157,52 @@ def _audio_device_id(device: QAudioDevice) -> bytes:
     return bytes(device.id().data())
 
 
+def _clamp_position_to_screens(
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    screen_rects: list[QRect] | None = None,
+) -> tuple[int, int]:
+    """Ensure a restored window position stays visible on an active screen."""
+    if screen_rects is None:
+        rects: list[QRect] = []
+        for screen in QGuiApplication.screens():
+            avail = screen.availableGeometry()
+            if avail.width() <= 0 or avail.height() <= 0:
+                avail = screen.geometry()
+            if avail.width() > 0 and avail.height() > 0:
+                rects.append(avail)
+    else:
+        rects = [r for r in screen_rects if r.width() > 0 and r.height() > 0]
+
+    if not rects:
+        return (x, y)
+
+    w = max(1, int(width))
+    h = max(1, int(height))
+    win_rect = QRect(x, y, w, h)
+    min_vis_w = min(80, w)
+    min_vis_h = min(60, h)
+    for rect in rects:
+        inter = rect.intersected(win_rect)
+        if inter.width() >= min_vis_w and inter.height() >= min_vis_h:
+            return (x, y)
+
+    win_cx = x + w // 2
+    win_cy = y + h // 2
+    best = min(
+        rects,
+        key=lambda r: abs(win_cx - (r.x() + r.width() // 2))
+        + abs(win_cy - (r.y() + r.height() // 2)),
+    )
+    max_x = max(best.x(), best.x() + best.width() - w)
+    max_y = max(best.y(), best.y() + best.height() - h)
+    cx = max(best.x(), min(max_x, x))
+    cy = max(best.y(), min(max_y, y))
+    return (cx, cy)
+
+
 class NanitPipWindow(QWidget):
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -178,6 +225,7 @@ class NanitPipWindow(QWidget):
         self._armed_initial_placement = False
         self._quitting = False
         self._player_signals_connected = False
+        self._blur_enabled = False
 
         self._pos_receiver = KWinPositionReceiver(self)
         self._pos_receiver.position_received.connect(self._on_kwin_position_received)
@@ -498,7 +546,8 @@ class NanitPipWindow(QWidget):
                 )
                 self._armed_initial_placement = res.ok
             elif pos is not None:
-                self.move(pos[0], pos[1])
+                cx, cy = _clamp_position_to_screens(pos[0], pos[1], self.width(), self.height())
+                self.move(cx, cy)
                 self._armed_initial_placement = True
         super().setVisible(visible)
 
@@ -521,7 +570,9 @@ class NanitPipWindow(QWidget):
         alpha = max(0.35, min(1.0, float(opacity)))
         self._canvas.set_opacity(alpha)
         want_blur = (alpha < 0.999) and not self._canvas.is_crop_mode()
-        set_blur_behind(self.windowHandle(), want_blur)
+        if want_blur or self._blur_enabled:
+            applied = set_blur_behind(self.windowHandle(), want_blur)
+            self._blur_enabled = want_blur and applied
 
     def _apply_kwin_state(self, *, restore_position: bool = False) -> None:
         if self._quitting:
@@ -547,7 +598,8 @@ class NanitPipWindow(QWidget):
         # Fallback for non-KWin environments (e.g., X11)
         if pos is not None:
             self._pending_position_restore = False
-            self.move(pos[0], pos[1])
+            cx, cy = _clamp_position_to_screens(pos[0], pos[1], self.width(), self.height())
+            self.move(cx, cy)
         has_flag = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         if has_flag != self._config.always_on_top:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._config.always_on_top)
@@ -671,7 +723,9 @@ class NanitPipWindow(QWidget):
         if self.width() < 560 or self.height() < 340:
             self.resize(max(self.width(), 640), max(self.height(), 390))
         self._canvas.set_crop_mode(True)
-        set_blur_behind(self.windowHandle(), False)
+        if self._blur_enabled:
+            set_blur_behind(self.windowHandle(), False)
+            self._blur_enabled = False
         self._hud.hide()
         self._position_huds()
         self._crop_hud.show()
@@ -1542,6 +1596,7 @@ class NanitPipWindow(QWidget):
     def _on_app_about_to_quit(self) -> None:
         self._quitting = True
         self._stop_runtime_activity()
+        cleanup_pending_scripts()
         if self._tray is not None:
             self._tray.hide()
 
@@ -1558,6 +1613,7 @@ class NanitPipWindow(QWidget):
 
     def _finalize_quit(self) -> None:
         self._stop_runtime_activity()
+        cleanup_pending_scripts()
         if self._tray is not None:
             self._tray.hide()
         self.hide()
