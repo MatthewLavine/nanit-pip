@@ -12,13 +12,15 @@ import ctypes
 import json
 import math
 import os
+import sys
 import tempfile
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import ClassInfo, QObject, QTimer, Signal, Slot
-from PySide6.QtGui import QRegion, QWindow
+from PySide6.QtGui import QGuiApplication, QRegion, QWindow
 
 shiboken6: Any
 try:
@@ -101,6 +103,47 @@ class KWinPositionReceiver(QObject):
 
 _BLUR_FN = None
 _BLUR_LOADED = False
+_PENDING_CLEANUPS: dict[str, tuple[str, QTimer]] = {}
+_SYSTEM_LIB_PREFIXES = ("/usr/lib/", "/usr/lib64/", "/lib/", "/lib64/")
+
+
+def _is_safe_for_system_kf6_blur() -> bool:
+    """Only call system libKF6WindowSystem when running against system Qt6 on Linux."""
+    if sys.platform != "linux" or getattr(sys, "frozen", False):
+        return False
+    app = QGuiApplication.instance()
+    if isinstance(app, QGuiApplication) and app.platformName() not in ("wayland", "xcb"):
+        return False
+    try:
+        import PySide6
+
+        pyside_file = getattr(PySide6, "__file__", None)
+        if not pyside_file:
+            return False
+        if (Path(pyside_file).resolve().parent / "Qt" / "lib").is_dir():
+            return False
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+    try:
+        maps_text = Path("/proc/self/maps").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    found_qt_gui = False
+    for line in maps_text.splitlines():
+        if "libQt6Gui.so" not in line:
+            continue
+        parts = line.split(maxsplit=5)
+        if len(parts) < 6:
+            continue
+        lib_path = parts[5].strip()
+        if (
+            not lib_path.startswith(_SYSTEM_LIB_PREFIXES)
+            or "site-packages" in lib_path
+            or "dist-packages" in lib_path
+        ):
+            return False
+        found_qt_gui = True
+    return found_qt_gui
 
 
 def _load_blur_fn():
@@ -108,6 +151,9 @@ def _load_blur_fn():
     if _BLUR_LOADED:
         return _BLUR_FN
     _BLUR_LOADED = True
+    if not _is_safe_for_system_kf6_blur():
+        _BLUR_FN = None
+        return None
     try:
         lib = ctypes.CDLL("libKF6WindowSystem.so.6")
         fn = lib._ZN14KWindowEffects16enableBlurBehindEP7QWindowbRK7QRegion
@@ -223,6 +269,43 @@ def is_kwin_available() -> bool:
     return iface.isValid()
 
 
+def _cleanup_script(plugin_name: str) -> None:
+    entry = _PENDING_CLEANUPS.pop(plugin_name, None)
+    if entry is None:
+        return
+    tmp_path, timer = entry
+    try:
+        timer.stop()
+        timer.deleteLater()
+    except RuntimeError:
+        pass
+    try:
+        if QDBusConnection is not None and QDBusInterface is not None:
+            bus = QDBusConnection.sessionBus()
+            if bus.isConnected():
+                iface = QDBusInterface(
+                    "org.kde.KWin",
+                    "/Scripting",
+                    "org.kde.kwin.Scripting",
+                    bus,
+                )
+                if iface.isValid():
+                    iface.call("unloadScript", plugin_name)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        pass
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def cleanup_pending_scripts() -> None:
+    """Synchronously unload any deferred KWin scripts and remove their temp JS files."""
+    for name in list(_PENDING_CLEANUPS):
+        _cleanup_script(name)
+
+
 def _run_kwin_js(js_code: str, *, defer_unload_ms: int = 0) -> KWinResult:
     if QDBusConnection is None or QDBusInterface is None or QDBusMessage is None:
         return KWinResult(False, "QtDBus is unavailable on this platform")
@@ -274,25 +357,13 @@ def _run_kwin_js(js_code: str, *, defer_unload_ms: int = 0) -> KWinResult:
             scripting.call("start")
 
         if defer_unload_ms > 0:
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.setInterval(defer_unload_ms)
+            timer.timeout.connect(lambda name=plugin_name: _cleanup_script(name))
+            _PENDING_CLEANUPS[plugin_name] = (tmp_path, timer)
+            timer.start()
             cleanup_deferred = True
-
-            def _finish_cleanup() -> None:
-                try:
-                    iface = QDBusInterface(
-                        "org.kde.KWin",
-                        "/Scripting",
-                        "org.kde.kwin.Scripting",
-                        QDBusConnection.sessionBus(),
-                    )
-                    if iface.isValid():
-                        iface.call("unloadScript", plugin_name)
-                finally:
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
-
-            QTimer.singleShot(defer_unload_ms, _finish_cleanup)
         else:
             scripting.call("unloadScript", plugin_name)
 
