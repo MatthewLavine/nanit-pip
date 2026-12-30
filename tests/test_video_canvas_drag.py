@@ -388,7 +388,14 @@ class VideoCanvasDragFallbackTests(unittest.TestCase):
 
         win_handle = win.windowHandle()
         assert win_handle is not None
-        with mock.patch.object(win_handle, "startSystemResize", return_value=False):
+        with (
+            mock.patch.object(win_handle, "startSystemResize", return_value=False),
+            mock.patch.object(win_handle, "startSystemMove", return_value=False),
+        ):
+            # Already-armed timers are cancelled on resize start and guarded mid-drag
+            win._aspect_snap_timer.start(500)
+            win._resize_save_timer.start(500)
+            win._did_initial_aspect_snap = False
             w = win.width()
             h = win.height()
             win._canvas.mousePressEvent(
@@ -400,6 +407,10 @@ class VideoCanvasDragFallbackTests(unittest.TestCase):
                     Qt.MouseButton.LeftButton,
                 )
             )
+            self.assertEqual(win._canvas.cursor().shape(), Qt.CursorShape.SizeHorCursor)
+            self.assertFalse(win._aspect_snap_timer.isActive())
+            self.assertFalse(win._resize_save_timer.isActive())
+
             win._canvas.mouseMoveEvent(
                 _make_mouse_event(
                     QEvent.Type.MouseMove,
@@ -410,13 +421,19 @@ class VideoCanvasDragFallbackTests(unittest.TestCase):
                 )
             )
             self._app.processEvents()
-            # Mid-drag: aspect snap and resize persistence timers must NOT arm
+            # Mid-drag: aspect snap, demo initial snap, and persist are all deferred
+            dragged_w = win.width()
+            with mock.patch.object(win._config, "save") as cfg_save:
+                win._snap_window_to_aspect()
+                win._persist_window_size()
+                win._on_demo_tick()
+                cfg_save.assert_not_called()
+            self.assertFalse(win._did_initial_aspect_snap)
             self.assertFalse(win._aspect_snap_timer.isActive())
             self.assertFalse(win._resize_save_timer.isActive())
             self.assertEqual(win._last_resize_edges, Qt.Edge.RightEdge)
 
             # On release: snaps cleanly using the dragged width and schedules save
-            dragged_w = win.width()
             win._canvas.mouseReleaseEvent(
                 _make_mouse_event(
                     QEvent.Type.MouseButtonRelease,
@@ -429,6 +446,85 @@ class VideoCanvasDragFallbackTests(unittest.TestCase):
             self.assertEqual(win.width(), dragged_w)
             self.assertAlmostEqual(win.width() / win.height(), 960 / 540, delta=0.03)
             self.assertTrue(win._resize_save_timer.isActive())
+
+            # Consecutive resize on the same edge restores resize cursor even without pointer move
+            w2 = win.width()
+            h2 = win.height()
+            win._canvas.mousePressEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(float(w2 - 2), float(h2 // 2)),
+                    QPointF(float(win.x() + w2 - 2), float(win.y() + h2 // 2)),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            self.assertEqual(win._canvas.cursor().shape(), Qt.CursorShape.SizeHorCursor)
+            win._canvas.mouseReleaseEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonRelease,
+                    QPointF(float(w2 - 2), float(h2 // 2)),
+                    QPointF(float(win.x() + w2 - 2), float(win.y() + h2 // 2)),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                )
+            )
+
+            # Manual move defers moveEvent, leaveEvent, and _capture_window_position until release
+            win._pos_query_timer.stop()
+            win._canvas.mousePressEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(float(win.width() // 2), float(win.height() // 2)),
+                    QPointF(float(win.x() + win.width() // 2), float(win.y() + win.height() // 2)),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            win._pos_query_timer.stop()
+            win._canvas.mouseMoveEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseMove,
+                    QPointF(float(win.width() // 2 + 25), float(win.height() // 2 + 15)),
+                    QPointF(
+                        float(win.x() + win.width() // 2 + 25),
+                        float(win.y() + win.height() // 2 + 15),
+                    ),
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            self._app.processEvents()
+            win.leaveEvent(QEvent(QEvent.Type.Leave))
+            self.assertFalse(win._pos_query_timer.isActive())
+            self.assertTrue(win._awaiting_move_finish)
+            with mock.patch.object(win, "_on_kwin_position_received") as pos_cb:
+                win._capture_window_position()
+                pos_cb.assert_not_called()
+
+            # Starting a new drag while a prior manual drag is active ends the old drag first
+            # so _last_resize_edges for the new drag is preserved
+            win._canvas.mousePressEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(2.0, float(win.height() // 2)),
+                    QPointF(float(win.x() + 2), float(win.y() + win.height() // 2)),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            self.assertEqual(win._last_resize_edges, Qt.Edge.LeftEdge)
+            self.assertEqual(win._canvas.cursor().shape(), Qt.CursorShape.SizeHorCursor)
+            win._canvas.mouseReleaseEvent(
+                _make_mouse_event(
+                    QEvent.Type.MouseButtonRelease,
+                    QPointF(2.0, float(win.height() // 2)),
+                    QPointF(float(win.x() + 2), float(win.y() + win.height() // 2)),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                )
+            )
+            self.assertTrue(win._pos_query_timer.isActive())
 
 
 if __name__ == "__main__":

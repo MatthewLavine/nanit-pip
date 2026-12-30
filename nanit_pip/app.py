@@ -838,7 +838,7 @@ class NanitPipWindow(QWidget):
         self._last_frame_at = time.monotonic()
         self._has_received_frame = True
         self._canvas.set_frame(img)
-        if not self._did_initial_aspect_snap:
+        if not self._did_initial_aspect_snap and not self._canvas.is_window_dragging():
             self._did_initial_aspect_snap = True
             if self._config.lock_aspect_ratio:
                 self._snap_window_to_aspect(prefer_width=True)
@@ -854,7 +854,7 @@ class NanitPipWindow(QWidget):
         self._reconnect_attempt = 0
         self._canvas.set_frame(img)
         self._canvas.set_status("", warning=False, live=True)
-        if not self._did_initial_aspect_snap:
+        if not self._did_initial_aspect_snap and not self._canvas.is_window_dragging():
             self._did_initial_aspect_snap = True
             if self._config.lock_aspect_ratio:
                 self._snap_window_to_aspect(prefer_width=True)
@@ -1413,6 +1413,8 @@ class NanitPipWindow(QWidget):
     def _on_canvas_resize_started(self, edges: Qt.Edge) -> None:
         self._pending_position_restore = False
         self._last_resize_edges = edges
+        self._aspect_snap_timer.stop()
+        self._resize_save_timer.stop()
         # Left/top edge resizes also change the window's top-left (x, y)
         if edges & (Qt.Edge.LeftEdge | Qt.Edge.TopEdge):
             self._awaiting_move_finish = True
@@ -1423,6 +1425,7 @@ class NanitPipWindow(QWidget):
             self._snapping_aspect
             or not self._config.lock_aspect_ratio
             or self._canvas.is_crop_mode()
+            or self._canvas.is_window_dragging()
         ):
             return
         aspect = self._displayed_aspect_ratio()
@@ -1598,7 +1601,7 @@ class NanitPipWindow(QWidget):
             self._hud.hide()
 
     def _persist_window_size(self) -> None:
-        if not self._canvas.is_crop_mode():
+        if not self._canvas.is_crop_mode() and not self._canvas.is_window_dragging():
             self._config.window_width = self.width()
             self._config.window_height = self.height()
             self._config.save()

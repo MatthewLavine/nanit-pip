@@ -799,6 +799,7 @@ class VideoCanvas(QWidget):
 
         # Normal PiP mode: prefer native compositor resize/move, fall back to manual Qt drag
         # on platforms where startSystemResize/startSystemMove is unsupported (e.g. macOS).
+        self._end_window_drag()
         top = self.window()
         if top is None:
             super().mousePressEvent(event)
@@ -809,7 +810,6 @@ class VideoCanvas(QWidget):
         if edges != Qt.Edge(0):
             self.resize_started.emit(edges)
             if win is not None and win.startSystemResize(edges):
-                self._end_window_drag()
                 event.accept()
                 return
             self._window_drag_mode = "resize"
@@ -817,12 +817,12 @@ class VideoCanvas(QWidget):
             self._window_drag_start_global = event.globalPosition()
             self._window_drag_start_pos = top.pos()
             self._window_drag_start_geom = top.geometry()
+            self.setCursor(QCursor(self._cursor_for_edges(edges)))
             event.accept()
             return
 
         self.move_started.emit()
         if win is not None and win.startSystemMove():
-            self._end_window_drag()
             event.accept()
             return
         self._window_drag_mode = "move"
