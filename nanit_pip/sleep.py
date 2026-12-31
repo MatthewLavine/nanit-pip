@@ -288,8 +288,17 @@ def parse_activity_events(
     return None if parsed is None else parsed[0]
 
 
-def parse_babies_payload(payload: bytes | str) -> list[tuple[str, str]] | None:
-    """Parse Nanit GET /babies response into a list of (uid, name) pairs."""
+@dataclass(frozen=True)
+class BabyInfo:
+    """Metadata for one baby entry returned by Nanit GET /babies."""
+
+    uid: str
+    name: str
+    camera_uid: str = ""
+
+
+def parse_babies_info(payload: bytes | str) -> list[BabyInfo] | None:
+    """Parse Nanit GET /babies response into BabyInfo entries (uid, name, camera_uid)."""
     try:
         text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
         data = json.loads(text)
@@ -302,15 +311,33 @@ def parse_babies_payload(payload: bytes | str) -> list[tuple[str, str]] | None:
     if not isinstance(babies, list):
         return None
 
-    result: list[tuple[str, str]] = []
+    result: list[BabyInfo] = []
     for entry in babies:
         if not isinstance(entry, dict):
             continue
         uid = entry.get("uid")
-        if isinstance(uid, str) and uid.strip():
-            name = entry.get("name")
-            result.append((uid.strip(), str(name).strip() if isinstance(name, str) else ""))
+        if not isinstance(uid, str) or not uid.strip():
+            continue
+        name = entry.get("name")
+        clean_name = name.strip() if isinstance(name, str) else ""
+        raw_cam = entry.get("camera_uid")
+        camera_uid = raw_cam.strip() if isinstance(raw_cam, str) else ""
+        if not camera_uid:
+            cam_obj = entry.get("camera")
+            if isinstance(cam_obj, dict):
+                nested_uid = cam_obj.get("uid")
+                if isinstance(nested_uid, str):
+                    camera_uid = nested_uid.strip()
+        result.append(BabyInfo(uid=uid.strip(), name=clean_name, camera_uid=camera_uid))
     return result
+
+
+def parse_babies_payload(payload: bytes | str) -> list[tuple[str, str]] | None:
+    """Parse Nanit GET /babies response into a list of (uid, name) pairs."""
+    info = parse_babies_info(payload)
+    if info is None:
+        return None
+    return [(baby.uid, baby.name) for baby in info]
 
 
 def _collapse_short_crib_blips(
@@ -591,6 +618,8 @@ class SleepPoller(QObject):
     tokens_updated = Signal(str, str)  # (access_token, refresh_token)
     baby_uid_resolved = Signal(str)
     baby_name_resolved = Signal(str)
+    camera_uid_resolved = Signal(str)
+    babies_lookup_failed = Signal()
     auth_expired = Signal(str)
 
     def __init__(
@@ -614,8 +643,10 @@ class SleepPoller(QObject):
         self._refresh_token = ""
         self._baby_uid = ""
         self._need_baby_name = False
+        self._need_camera_uid = False
         self._did_babies_lookup = False
         self._name_only_lookup = False
+        self._pending_token_refresh = False
         self._sleep_log: dict[str, SleepEvent] = {}
         self._did_initial_events_fetch = False
         self._last_sync_wall_ts: float | None = None
@@ -643,6 +674,7 @@ class SleepPoller(QObject):
         refresh_token: str,
         baby_uid: str = "",
         need_baby_name: bool = False,
+        need_camera_uid: bool = False,
     ) -> None:
         self.stop()
         clean_uid = baby_uid.strip()
@@ -652,8 +684,10 @@ class SleepPoller(QObject):
         self._refresh_token = refresh_token.strip()
         self._baby_uid = clean_uid
         self._need_baby_name = bool(need_baby_name)
+        self._need_camera_uid = bool(need_camera_uid)
         self._did_babies_lookup = False
         self._name_only_lookup = False
+        self._pending_token_refresh = False
         self._retried_after_refresh = False
         self._consecutive_refresh_failures = 0
         self._fast_resync_retries = 0
@@ -667,10 +701,13 @@ class SleepPoller(QObject):
         self._timer.start()
         self._poll_once()
 
-    def poll_now(self) -> None:
+    def poll_now(self, *, retry_babies: bool = False) -> None:
         """Trigger an immediate poll if periodic polling is active."""
         if not self._timer.isActive():
             return
+        if retry_babies:
+            self._need_camera_uid = True
+            self._did_babies_lookup = False
         self._fast_resync_retries = 0
         prev_reply = self._active_reply
         self._poll_once()
@@ -698,12 +735,21 @@ class SleepPoller(QObject):
         self._did_babies_lookup = False
         self._poll_once()
 
+    def request_camera_uid(self) -> None:
+        """Trigger a one-shot /babies lookup for camera_uid while periodic polling is active."""
+        if not self._access_token and not self._refresh_token:
+            return
+        self._need_camera_uid = True
+        self._did_babies_lookup = False
+        self._poll_once()
+
     def fetch_baby_name_once(
         self,
         *,
         access_token: str,
         refresh_token: str,
         baby_uid: str = "",
+        need_camera_uid: bool = False,
     ) -> None:
         """Run a one-shot /babies lookup without starting periodic sleep/activity polling."""
         self.stop()
@@ -714,8 +760,10 @@ class SleepPoller(QObject):
         self._refresh_token = refresh_token.strip()
         self._baby_uid = clean_uid
         self._need_baby_name = True
+        self._need_camera_uid = bool(need_camera_uid)
         self._did_babies_lookup = False
         self._name_only_lookup = True
+        self._pending_token_refresh = False
         self._retried_after_refresh = False
         self._consecutive_refresh_failures = 0
         self._fast_resync_retries = 0
@@ -723,6 +771,31 @@ class SleepPoller(QObject):
             self._reset_timeline_state()
             return
         self._poll_once()
+
+    def request_token_refresh(
+        self,
+        *,
+        access_token: str = "",
+        refresh_token: str = "",
+    ) -> None:
+        """Trigger a single-owner token refresh (e.g. for the camera WebSocket)."""
+        if self._active_reply is not None:
+            wall_age = abs(time.time() - self._active_started_wall_ts)
+            mono_age = time.monotonic() - self._active_started_mono
+            if wall_age > STALE_REPLY_AGE_SEC or mono_age > STALE_REPLY_AGE_SEC:
+                self._abort_active_reply()
+        if self._active_kind == "refresh" and self._active_reply is not None:
+            return
+        if not self._timer.isActive() and not self._name_only_lookup:
+            self._access_token = access_token.strip()
+            self._refresh_token = refresh_token.strip()
+        if not self._refresh_token:
+            self._handle_auth_expired("Nanit session expired — sign in again in Settings.")
+            return
+        if self._active_reply is not None:
+            self._pending_token_refresh = True
+            return
+        self._start_refresh()
 
     def _abort_active_reply(self) -> None:
         self._active_kind = ""
@@ -744,6 +817,8 @@ class SleepPoller(QObject):
         self._resync_retry_timer.stop()
         self._consecutive_refresh_failures = 0
         self._fast_resync_retries = 0
+        self._name_only_lookup = False
+        self._pending_token_refresh = False
         self._abort_active_reply()
 
     def _needs_full_events_sync(self, now: float) -> bool:
@@ -774,7 +849,9 @@ class SleepPoller(QObject):
         if not self._access_token:
             self._start_refresh()
             return
-        if not self._baby_uid or (self._need_baby_name and not self._did_babies_lookup):
+        if not self._baby_uid or (
+            (self._need_baby_name or self._need_camera_uid) and not self._did_babies_lookup
+        ):
             self._start_get("babies", f"{self._base_url}/babies")
             return
         if self._name_only_lookup:
@@ -803,6 +880,7 @@ class SleepPoller(QObject):
         reply.finished.connect(self._on_reply_finished)
 
     def _start_refresh(self) -> None:
+        self._pending_token_refresh = False
         if not self._refresh_token:
             self._handle_auth_expired("Nanit session expired — sign in again in Settings.")
             return
@@ -867,10 +945,18 @@ class SleepPoller(QObject):
 
             if status != 200 or reply.error() != QNetworkReply.NetworkError.NoError:
                 self._retried_after_refresh = False
+                if kind == "babies":
+                    self.babies_lookup_failed.emit()
                 if kind == "babies" and (self._baby_uid or self._name_only_lookup):
                     self._did_babies_lookup = True
-                    if not self._name_only_lookup:
+                    was_name_only = self._name_only_lookup
+                    self._name_only_lookup = False
+                    if self._pending_token_refresh:
+                        self._start_refresh()
+                    elif not was_name_only:
                         self._poll_once()
+                elif self._pending_token_refresh:
+                    self._start_refresh()
                 elif kind in ("events", "feed"):
                     self._maybe_schedule_fast_resync_retry()
                 return
@@ -880,27 +966,36 @@ class SleepPoller(QObject):
 
             if kind == "babies":
                 self._did_babies_lookup = True
-                babies = parse_babies_payload(raw)
+                was_name_only = self._name_only_lookup
+                self._name_only_lookup = False
+                babies = parse_babies_info(raw)
                 if babies:
+                    selected = None
                     if self._baby_uid:
-                        selected_name = ""
-                        for b_uid, b_name in babies:
-                            if b_uid == self._baby_uid:
-                                selected_name = b_name
+                        for baby in babies:
+                            if baby.uid == self._baby_uid:
+                                selected = baby
                                 break
                     else:
-                        selected_uid, selected_name = babies[0]
-                        self._baby_uid = selected_uid
+                        selected = babies[0]
+                        self._baby_uid = selected.uid
                         self.baby_uid_resolved.emit(self._baby_uid)
-                    if selected_name:
-                        self.baby_name_resolved.emit(selected_name)
-                if self._baby_uid and not self._name_only_lookup:
+                    if selected is not None:
+                        if selected.name:
+                            self.baby_name_resolved.emit(selected.name)
+                        if selected.camera_uid:
+                            self.camera_uid_resolved.emit(selected.camera_uid)
+                if self._pending_token_refresh:
+                    self._start_refresh()
+                elif self._baby_uid and not was_name_only:
                     self._poll_once()
                 return
 
             list_key = "feed" if kind == "feed" else "events"
             parsed = _parse_activity_events_with_meta(raw, list_key=list_key)
             if parsed is None:
+                if self._pending_token_refresh:
+                    self._start_refresh()
                 return
             events, raw_count, oldest_raw_ts = parsed
             now = time.time()
@@ -929,6 +1024,8 @@ class SleepPoller(QObject):
             self.status_updated.emit(sleep_status_from_log(self._sleep_log.values(), now_ts=now))
             motion_ts, sound_ts = extract_latest_activity(events)
             self.activity_updated.emit(motion_ts, sound_ts)
+            if self._pending_token_refresh:
+                self._start_refresh()
         finally:
             reply.deleteLater()
 
@@ -964,6 +1061,7 @@ class SleepPoller(QObject):
             self._consecutive_refresh_failures = 0
             self._retried_after_refresh = True
             self.tokens_updated.emit(access, refresh)
-            self._poll_once(after_refresh=True)
+            if self._timer.isActive() or self._name_only_lookup:
+                self._poll_once(after_refresh=True)
         else:
             self._record_transient_refresh_failure()

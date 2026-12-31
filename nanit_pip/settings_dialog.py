@@ -44,7 +44,7 @@ class NanitLoginDialog(QDialog):
         layout = QVBoxLayout(self)
 
         intro = QLabel(
-            "Sign in with your Nanit account to poll asleep and awake timeline events. "
+            "Sign in with your Nanit account for asleep/awake timelines and live breathing status. "
             "Your password is not saved; only refresh tokens are stored locally."
         )
         intro.setWordWrap(True)
@@ -169,6 +169,7 @@ class SettingsDialog(QDialog):
         self._nanit_access_token = config.nanit_access_token
         self._nanit_refresh_token = config.nanit_refresh_token
         self._nanit_baby_uid = config.nanit_baby_uid
+        self._nanit_camera_uid = config.nanit_camera_uid
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -206,6 +207,10 @@ class SettingsDialog(QDialog):
         self.show_sleep_cb = QCheckBox("Show asleep / awake duration (Nanit Cloud)")
         self.show_sleep_cb.setChecked(config.show_sleep_status)
         form.addRow("Sleep overlay:", self.show_sleep_cb)
+
+        self.show_breathing_cb = QCheckBox("Show breathing rate when active (Nanit Cloud)")
+        self.show_breathing_cb.setChecked(config.show_breathing)
+        form.addRow("Breathing:", self.show_breathing_cb)
 
         self.show_activity_cb = QCheckBox(
             "Show subtle motion & sound indicators (nanit-web / Nanit Cloud)"
@@ -314,6 +319,7 @@ class SettingsDialog(QDialog):
             self._nanit_access_token = ""
             self._nanit_refresh_token = ""
             self._nanit_baby_uid = ""
+            self._nanit_camera_uid = ""
             self._auth_modified = True
             self._refresh_nanit_auth_ui()
             return
@@ -323,6 +329,7 @@ class SettingsDialog(QDialog):
             self._nanit_access_token = dlg.access_token
             self._nanit_refresh_token = dlg.refresh_token
             self._nanit_baby_uid = ""
+            self._nanit_camera_uid = ""
             self._auth_modified = True
             self._refresh_nanit_auth_ui()
 
@@ -336,6 +343,7 @@ class SettingsDialog(QDialog):
         config.show_sensors = self.show_sensors_cb.isChecked()
         config.temperature_unit = "C" if self.unit_combo.currentIndex() == 1 else "F"
         config.show_sleep_status = self.show_sleep_cb.isChecked()
+        config.show_breathing = self.show_breathing_cb.isChecked()
         config.show_activity_indicators = self.show_activity_cb.isChecked()
         config.show_baby_name = self.show_baby_name_cb.isChecked()
         config.baby_name = self.baby_name_edit.text().strip()
@@ -344,6 +352,7 @@ class SettingsDialog(QDialog):
             config.nanit_access_token = self._nanit_access_token
             config.nanit_refresh_token = self._nanit_refresh_token
             config.nanit_baby_uid = self._nanit_baby_uid
+            config.nanit_camera_uid = self._nanit_camera_uid
         config.demo_mode = self.demo_cb.isChecked()
         config.always_on_top = self.always_on_top_cb.isChecked()
         config.on_all_desktops = self.all_desktops_cb.isChecked()

@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 
 from . import APP_ID, APP_NAME
 from .about_dialog import AboutDialog
+from .breathing import BreathingMonitor, BreathingStatus
 from .config import AppConfig, CropRect
 from .demo import render_demo_frame
 from .kwin import (
@@ -70,6 +71,7 @@ ACTIVITY_DEDUPE_SEC = 5.0
 ACTIVITY_MAX_FUTURE_SKEW_SEC = 60.0
 WALL_CLOCK_JUMP_SEC = 60.0
 RESUME_POLL_DELAY_MS = 5_000
+CAMERA_LOOKUP_RETRY_MS = 30_000
 
 HUD_STYLE = """
 QFrame#HudBar {
@@ -344,7 +346,19 @@ class NanitPipWindow(QWidget):
         self._sleep_poller.tokens_updated.connect(self._on_nanit_tokens_updated)
         self._sleep_poller.baby_uid_resolved.connect(self._on_nanit_baby_uid_resolved)
         self._sleep_poller.baby_name_resolved.connect(self._on_nanit_baby_name_resolved)
+        self._sleep_poller.camera_uid_resolved.connect(self._on_nanit_camera_uid_resolved)
+        self._sleep_poller.babies_lookup_failed.connect(self._on_nanit_babies_lookup_failed)
         self._sleep_poller.auth_expired.connect(self._on_nanit_auth_expired)
+
+        # Live breathing motion monitor (Nanit camera WebSocket, passive read-only)
+        self._latest_breathing_status: BreathingStatus | None = None
+        self._breathing_monitor = BreathingMonitor(self)
+        self._breathing_monitor.status_updated.connect(self._on_breathing_status)
+        self._breathing_monitor.auth_refresh_needed.connect(self._on_breathing_auth_refresh_needed)
+
+        self._camera_lookup_retry_timer = QTimer(self)
+        self._camera_lookup_retry_timer.setSingleShot(True)
+        self._camera_lookup_retry_timer.timeout.connect(self._on_camera_lookup_retry)
 
         self._last_overlay_tick_wall_ts: float = time.time()
         self._resume_poll_timer = QTimer(self)
@@ -832,6 +846,7 @@ class NanitPipWindow(QWidget):
         self._refresh_baby_name_badge()
         self._restart_sensor_polling()
         self._restart_sleep_polling()
+        self._restart_breathing_monitor(allow_metadata_fetch=False)
         self._restart_activity_polling()
 
         if self._config.demo_mode:
@@ -1037,23 +1052,26 @@ class NanitPipWindow(QWidget):
             and not self._config.baby_name
             and not self._detected_baby_name
         )
+        need_camera = self._need_cloud_camera_uid()
         self._sleep_poller_active = True
         self._sleep_poller.configure(
             access_token=self._config.nanit_access_token,
             refresh_token=self._config.nanit_refresh_token,
             baby_uid=baby_uid,
             need_baby_name=need_name,
+            need_camera_uid=need_camera,
         )
 
-    def _sync_sleep_poller_state(self) -> None:
+    def _sync_sleep_poller_state(self) -> bool:
         """Start or stop SleepPoller only when its desired active state changes."""
         if self._config.demo_mode:
             self._restart_sleep_polling()
-            return
+            return True
         if self._want_cloud_sleep_poller() != self._sleep_poller_active:
             self._restart_sleep_polling()
-        else:
-            self._refresh_sleep_badge()
+            return True
+        self._refresh_sleep_badge()
+        return False
 
     def _on_sleep_status(self, status: SleepStatus | None) -> None:
         self._latest_sleep_status = status
@@ -1072,6 +1090,14 @@ class NanitPipWindow(QWidget):
         self._config.nanit_access_token = access_token
         self._config.nanit_refresh_token = refresh_token
         self._config.save()
+        if self._want_breathing_monitor() and self._config.nanit_camera_uid:
+            if self._breathing_monitor.is_active_session():
+                self._breathing_monitor.update_access_token(access_token)
+            else:
+                self._breathing_monitor.configure(
+                    camera_uid=self._config.nanit_camera_uid,
+                    access_token=access_token,
+                )
 
     def _on_nanit_baby_uid_resolved(self, baby_uid: str) -> None:
         if baby_uid and self._config.nanit_baby_uid != baby_uid:
@@ -1084,6 +1110,47 @@ class NanitPipWindow(QWidget):
         if clean and clean != self._detected_baby_name:
             self._detected_baby_name = clean
             self._refresh_baby_name_badge()
+
+    def _on_nanit_camera_uid_resolved(self, camera_uid: str) -> None:
+        clean = camera_uid.strip()
+        if not clean:
+            return
+        self._camera_lookup_retry_timer.stop()
+        if self._config.nanit_camera_uid != clean:
+            self._config.nanit_camera_uid = clean
+            self._config.save()
+        if (
+            self._want_breathing_monitor()
+            and self._config.nanit_access_token
+            and (
+                not self._breathing_monitor.is_active_session()
+                or self._breathing_monitor.camera_uid() != clean
+            )
+        ):
+            self._breathing_monitor.configure(
+                camera_uid=clean,
+                access_token=self._config.nanit_access_token,
+            )
+
+    def _on_nanit_babies_lookup_failed(self) -> None:
+        if (
+            not self._quitting
+            and self._need_cloud_camera_uid()
+            and not self._camera_lookup_retry_timer.isActive()
+        ):
+            self._camera_lookup_retry_timer.start(CAMERA_LOOKUP_RETRY_MS)
+
+    def _on_camera_lookup_retry(self) -> None:
+        if not self._quitting and self._need_cloud_camera_uid():
+            self._maybe_fetch_cloud_baby_name()
+
+    def _need_cloud_camera_uid(self) -> bool:
+        return (
+            not self._config.demo_mode
+            and self._config.show_breathing
+            and not self._config.nanit_camera_uid.strip()
+            and self._config.has_nanit_cloud_auth()
+        )
 
     def _effective_baby_name(self) -> str:
         if not self._config.show_baby_name:
@@ -1098,22 +1165,28 @@ class NanitPipWindow(QWidget):
         self._canvas.set_baby_name(self._effective_baby_name())
 
     def _maybe_fetch_cloud_baby_name(self) -> None:
-        if (
-            self._config.demo_mode
-            or not self._config.show_baby_name
-            or bool(self._config.baby_name.strip())
-            or bool(self._detected_baby_name)
-            or not self._config.has_nanit_cloud_auth()
-        ):
+        need_name = (
+            not self._config.demo_mode
+            and self._config.show_baby_name
+            and not bool(self._config.baby_name.strip())
+            and not bool(self._detected_baby_name)
+            and self._config.has_nanit_cloud_auth()
+        )
+        need_camera = self._need_cloud_camera_uid()
+        if not need_name and not need_camera:
             return
         if self._sleep_poller_active:
-            self._sleep_poller.request_baby_name()
+            if need_camera:
+                self._sleep_poller.request_camera_uid()
+            if need_name:
+                self._sleep_poller.request_baby_name()
         else:
             baby_uid = extract_baby_uid(self._config.stream_url) or self._config.nanit_baby_uid
             self._sleep_poller.fetch_baby_name_once(
                 access_token=self._config.nanit_access_token,
                 refresh_token=self._config.nanit_refresh_token,
                 baby_uid=baby_uid,
+                need_camera_uid=need_camera,
             )
 
     def _set_show_baby_name(self, enabled: bool) -> None:
@@ -1124,6 +1197,7 @@ class NanitPipWindow(QWidget):
 
     def _on_nanit_auth_expired(self, _reason: str) -> None:
         self._resume_poll_timer.stop()
+        self._camera_lookup_retry_timer.stop()
         self._config.nanit_access_token = ""
         self._config.nanit_refresh_token = ""
         self._config.save()
@@ -1132,6 +1206,9 @@ class NanitPipWindow(QWidget):
         self._activity_by_source.pop("cloud", None)
         self._latest_sleep_status = None
         self._canvas.set_sleep_badge("")
+        self._breathing_monitor.stop()
+        self._latest_breathing_status = None
+        self._canvas.set_breathing_badge("")
         sensor_name = self._latest_reading.baby_name if self._latest_reading is not None else ""
         self._detected_baby_name = sensor_name
         self._refresh_baby_name_badge()
@@ -1142,23 +1219,110 @@ class NanitPipWindow(QWidget):
         self._config.save()
         self._sync_sleep_poller_state()
 
+    # ------------------------------------------------------------------ Breathing monitor
+    def _want_breathing_monitor(self) -> bool:
+        return (
+            not self._config.demo_mode
+            and self._config.has_nanit_cloud_auth()
+            and self._config.show_breathing
+        )
+
+    def _restart_breathing_monitor(self, *, allow_metadata_fetch: bool = True) -> None:
+        self._camera_lookup_retry_timer.stop()
+        self._breathing_monitor.stop()
+        self._latest_breathing_status = None
+        if not self._config.show_breathing:
+            self._canvas.set_breathing_badge("")
+            return
+        if self._config.demo_mode:
+            self._latest_breathing_status = BreathingStatus(
+                session_state="running",
+                breathing="normal",
+                breaths_per_minute=28,
+                alert_level="green",
+                received_mono=time.monotonic(),
+                received_wall=time.time(),
+            )
+            self._refresh_breathing_badge()
+            return
+        self._canvas.set_breathing_badge("")
+        if not self._want_breathing_monitor():
+            return
+        camera_uid = self._config.nanit_camera_uid.strip()
+        if camera_uid:
+            if self._config.nanit_access_token:
+                self._breathing_monitor.configure(
+                    camera_uid=camera_uid,
+                    access_token=self._config.nanit_access_token,
+                )
+            elif self._config.nanit_refresh_token:
+                self._sleep_poller.request_token_refresh(
+                    refresh_token=self._config.nanit_refresh_token,
+                )
+        elif allow_metadata_fetch:
+            self._maybe_fetch_cloud_baby_name()
+
+    def _on_breathing_status(self, status: BreathingStatus | None) -> None:
+        self._latest_breathing_status = status
+        self._refresh_breathing_badge()
+
+    def _on_breathing_auth_refresh_needed(self) -> None:
+        if not self._want_breathing_monitor():
+            return
+        self._sleep_poller.request_token_refresh(
+            access_token=self._config.nanit_access_token,
+            refresh_token=self._config.nanit_refresh_token,
+        )
+
+    def _refresh_breathing_badge(self) -> None:
+        if not self._config.show_breathing or self._latest_breathing_status is None:
+            self._canvas.set_breathing_badge("")
+            return
+        text = self._latest_breathing_status.format_badge(
+            ignore_staleness=self._config.demo_mode,
+        )
+        if not text:
+            self._canvas.set_breathing_badge("")
+            return
+        self._canvas.set_breathing_badge(
+            text,
+            self._latest_breathing_status.dot_color(),
+            alert=self._latest_breathing_status.is_alert(),
+        )
+
+    def _set_show_breathing(self, enabled: bool) -> None:
+        self._config.show_breathing = bool(enabled)
+        self._config.save()
+        self._restart_breathing_monitor()
+
     # ------------------------------------------------------------------ Motion & sound activity
     def _on_overlay_tick(self) -> None:
         now = time.time()
         elapsed_wall = now - self._last_overlay_tick_wall_ts
         self._last_overlay_tick_wall_ts = now
         self._refresh_sleep_badge()
+        self._refresh_breathing_badge()
         self._refresh_activity_badges()
         if (
-            self._sleep_poller_active
+            (
+                self._sleep_poller_active
+                or self._breathing_monitor.is_active_session()
+                or self._need_cloud_camera_uid()
+            )
             and not self._quitting
             and (elapsed_wall < 0.0 or elapsed_wall >= WALL_CLOCK_JUMP_SEC)
         ):
             self._resume_poll_timer.start(RESUME_POLL_DELAY_MS)
 
     def _on_resume_poll_timeout(self) -> None:
-        if not self._quitting and self._sleep_poller_active:
-            self._sleep_poller.poll_now()
+        if self._quitting:
+            return
+        if self._sleep_poller_active:
+            self._sleep_poller.poll_now(retry_babies=self._need_cloud_camera_uid())
+        elif self._need_cloud_camera_uid():
+            self._maybe_fetch_cloud_baby_name()
+        if self._breathing_monitor.is_active_session():
+            self._breathing_monitor.reconnect_now()
 
     def _latest_activity_timestamps(self) -> tuple[float | None, float | None]:
         latest_motion: float | None = None
@@ -1286,10 +1450,12 @@ class NanitPipWindow(QWidget):
             old_api_url = self._config.api_url
             old_show_sensors = self._config.show_sensors
             old_show_sleep = self._config.show_sleep_status
+            old_show_breathing = self._config.show_breathing
             old_show_activity = self._config.show_activity_indicators
             old_access = self._config.nanit_access_token
             old_refresh = self._config.nanit_refresh_token
             old_baby_uid = self._config.nanit_baby_uid
+            old_camera_uid = self._config.nanit_camera_uid
             old_demo = self._config.demo_mode
             dlg.apply_to_config(self._config)
             self._config.save()
@@ -1299,6 +1465,9 @@ class NanitPipWindow(QWidget):
             if self._config.lock_aspect_ratio:
                 self._snap_window_to_aspect(prefer_width=True)
             if self._config.stream_url != old_url or self._config.demo_mode != old_demo:
+                if extract_baby_uid(self._config.stream_url) != extract_baby_uid(old_url):
+                    self._config.nanit_camera_uid = ""
+                    self._config.save()
                 self._did_initial_aspect_snap = False
                 self.start_feed()
             else:
@@ -1313,6 +1482,7 @@ class NanitPipWindow(QWidget):
                     self._config.nanit_access_token != old_access
                     or self._config.nanit_refresh_token != old_refresh
                     or self._config.nanit_baby_uid != old_baby_uid
+                    or self._config.nanit_camera_uid != old_camera_uid
                 )
                 if cloud_auth_changed:
                     sensor_name = (
@@ -1327,9 +1497,13 @@ class NanitPipWindow(QWidget):
                     self._config.show_sleep_status != old_show_sleep
                     or self._config.show_activity_indicators != old_show_activity
                 ):
-                    self._sync_sleep_poller_state()
+                    restarted_sleep = self._sync_sleep_poller_state()
                 else:
                     self._refresh_sleep_badge()
+                if cloud_auth_changed or self._config.show_breathing != old_show_breathing:
+                    self._restart_breathing_monitor(allow_metadata_fetch=False)
+                else:
+                    self._refresh_breathing_badge()
                 if (
                     self._config.api_url != old_api_url
                     or self._config.show_activity_indicators != old_show_activity
@@ -1376,6 +1550,11 @@ class NanitPipWindow(QWidget):
         act_sleep.setCheckable(True)
         act_sleep.setChecked(self._config.show_sleep_status)
         act_sleep.triggered.connect(self._set_show_sleep_status)
+
+        act_breathing = menu.addAction("Show Breathing Rate")
+        act_breathing.setCheckable(True)
+        act_breathing.setChecked(self._config.show_breathing)
+        act_breathing.triggered.connect(self._set_show_breathing)
 
         act_activity = menu.addAction("Show Motion & Sound")
         act_activity.setCheckable(True)
@@ -1601,6 +1780,8 @@ class NanitPipWindow(QWidget):
         self._sensor_poller.stop()
         self._activity_poller.stop()
         self._sleep_poller.stop()
+        self._breathing_monitor.stop()
+        self._camera_lookup_retry_timer.stop()
         self._resume_poll_timer.stop()
         self._sleep_tick_timer.stop()
         self._watchdog_timer.stop()
