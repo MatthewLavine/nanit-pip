@@ -437,6 +437,81 @@ class BreathingTests(unittest.TestCase):
         self.assertTrue(_pump_until(lambda: not monitor._connected))
         self.assertTrue(monitor._reconnect_timer.isActive())
 
+    def _exercise_auth_handshake_rejection(self, response_bytes: bytes) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(0.05)
+        port = srv.getsockname()[1]
+        stop_evt = threading.Event()
+        seen_requests: list[bytes] = []
+
+        def _serve() -> None:
+            while not stop_evt.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(1.0)
+                    try:
+                        data = conn.recv(4096)
+                        if data:
+                            seen_requests.append(data)
+                        conn.sendall(response_bytes)
+                    except OSError:
+                        pass
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            refresh_calls = 0
+
+            def _on_refresh() -> None:
+                nonlocal refresh_calls
+                refresh_calls += 1
+
+            monitor = BreathingMonitor(ws_base=f"ws://127.0.0.1:{port}")
+            monitor.auth_refresh_needed.connect(_on_refresh)
+            monitor.configure(camera_uid="CAM1", access_token="expired_tok")
+            self.assertTrue(_pump_until(lambda: refresh_calls == 1, timeout_sec=2.0))
+
+            # Second auth error within cooldown is suppressed (no redundant refresh)
+            prev_req_count = len(seen_requests)
+            monitor._reconnect_timer.stop()
+            monitor._open_socket()
+            self.assertTrue(
+                _pump_until(lambda: len(seen_requests) > prev_req_count, timeout_sec=2.0)
+            )
+            self.assertTrue(_pump_until(lambda: monitor._ws is None, timeout_sec=2.0))
+            self.assertEqual(refresh_calls, 1)
+
+            # Once cooldown elapses, auth_refresh_needed emits again
+            monitor._last_auth_refresh_mono = time.monotonic() - AUTH_REFRESH_COOLDOWN_SEC - 1.0
+            monitor._reconnect_timer.stop()
+            monitor._open_socket()
+            self.assertTrue(_pump_until(lambda: refresh_calls == 2, timeout_sec=2.0))
+
+            # update_access_token() aborts even an in-flight handshake and sends the new token
+            monitor._reconnect_timer.stop()
+            monitor._open_socket()
+            self.assertIsNotNone(monitor._ws)
+            monitor.update_access_token("fresh_tok")
+            self.assertTrue(
+                _pump_until(
+                    lambda: any(b"Bearer fresh_tok" in req for req in seen_requests),
+                    timeout_sec=2.0,
+                )
+            )
+            monitor.stop()
+        finally:
+            stop_evt.set()
+            srv.close()
+            t.join(timeout=1.0)
+
     def test_breathing_monitor_http_401_403_auth_refresh_and_inflight_token_update(self) -> None:
         # Raw TCP server returning realistic HTTP 401/403 handshake rejections to Qt6 QWebSocket
         for response_bytes in (
@@ -448,84 +523,7 @@ class BreathingTests(unittest.TestCase):
             ),
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
         ):
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(("127.0.0.1", 0))
-            srv.listen(4)
-            srv.settimeout(0.05)
-            port = srv.getsockname()[1]
-            stop_evt = threading.Event()
-            seen_requests: list[bytes] = []
-
-            def _serve(
-                sock_srv: socket.socket = srv,
-                resp: bytes = response_bytes,
-                evt: threading.Event = stop_evt,
-                reqs: list[bytes] = seen_requests,
-            ) -> None:
-                while not evt.is_set():
-                    try:
-                        conn, _ = sock_srv.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        break
-                    with conn:
-                        conn.settimeout(1.0)
-                        try:
-                            data = conn.recv(4096)
-                            if data:
-                                reqs.append(data)
-                            conn.sendall(resp)
-                        except OSError:
-                            pass
-
-            t = threading.Thread(target=_serve, daemon=True)
-            t.start()
-            try:
-                refresh_calls = 0
-
-                def _on_refresh() -> None:
-                    nonlocal refresh_calls
-                    refresh_calls += 1
-
-                monitor = BreathingMonitor(ws_base=f"ws://127.0.0.1:{port}")
-                monitor.auth_refresh_needed.connect(_on_refresh)
-                monitor.configure(camera_uid="CAM1", access_token="expired_tok")
-                self.assertTrue(_pump_until(lambda: refresh_calls == 1, timeout_sec=2.0))
-
-                # Second auth error within cooldown is suppressed (no redundant refresh)
-                prev_req_count = len(seen_requests)
-                monitor._reconnect_timer.stop()
-                monitor._open_socket()
-                self.assertTrue(
-                    _pump_until(lambda: len(seen_requests) > prev_req_count, timeout_sec=2.0)
-                )
-                self.assertTrue(_pump_until(lambda: monitor._ws is None, timeout_sec=2.0))
-                self.assertEqual(refresh_calls, 1)
-
-                # Once cooldown elapses, auth_refresh_needed emits again
-                monitor._last_auth_refresh_mono = time.monotonic() - AUTH_REFRESH_COOLDOWN_SEC - 1.0
-                monitor._reconnect_timer.stop()
-                monitor._open_socket()
-                self.assertTrue(_pump_until(lambda: refresh_calls == 2, timeout_sec=2.0))
-
-                # update_access_token() aborts even an in-flight handshake and sends the new token
-                monitor._reconnect_timer.stop()
-                monitor._open_socket()
-                self.assertIsNotNone(monitor._ws)
-                monitor.update_access_token("fresh_tok")
-                self.assertTrue(
-                    _pump_until(
-                        lambda: any(b"Bearer fresh_tok" in req for req in seen_requests),
-                        timeout_sec=2.0,
-                    )
-                )
-                monitor.stop()
-            finally:
-                stop_evt.set()
-                srv.close()
-                t.join(timeout=1.0)
+            self._exercise_auth_handshake_rejection(response_bytes)
 
         # Hung handshake timeout cleans up and schedules reconnect
         hang_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

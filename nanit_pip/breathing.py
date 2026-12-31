@@ -88,7 +88,7 @@ class BreathingStatus:
     breathing: str | None = None
     breaths_per_minute: int | None = None
     alert_level: str | None = None
-    received_mono: float = 0.0
+    received_mono: float | None = None
     received_wall: float = 0.0
 
     def is_fresh(
@@ -98,7 +98,7 @@ class BreathingStatus:
         stale_sec: float = BREATHING_STALE_SEC,
     ) -> bool:
         """Return True if this reading was received within ``stale_sec``."""
-        if self.received_mono <= 0.0:
+        if self.received_mono is None:
             return False
         mono = time.monotonic() if now_mono is None else now_mono
         mono_age = mono - self.received_mono
@@ -437,8 +437,8 @@ class BreathingMonitor(QObject):
         self._connected = False
         self._reconnect_attempt = 0
         self._next_request_id = 1
-        self._last_auth_refresh_mono = 0.0
-        self._last_rx_mono = 0.0
+        self._last_auth_refresh_mono: float | None = None
+        self._last_rx_mono: float | None = None
         self._latest_status: BreathingStatus | None = None
 
         self._ws: QWebSocket | None = None
@@ -472,7 +472,7 @@ class BreathingMonitor(QObject):
         clean_token = access_token.strip()
         self._camera_uid = clean_uid
         self._access_token = clean_token
-        self._last_auth_refresh_mono = 0.0
+        self._last_auth_refresh_mono = None
         self._reconnect_attempt = 0
         if not clean_uid or not clean_token:
             return
@@ -485,7 +485,7 @@ class BreathingMonitor(QObject):
         if not clean_token:
             return
         self._access_token = clean_token
-        self._last_auth_refresh_mono = 0.0
+        self._last_auth_refresh_mono = None
         if not self._enabled or not self._camera_uid:
             return
         if not self._connected:
@@ -500,13 +500,13 @@ class BreathingMonitor(QObject):
         self._reconnect_timer.stop()
         self._teardown_socket()
         self._clear_status()
-        self._last_auth_refresh_mono = 0.0
+        self._last_auth_refresh_mono = None
         self._reconnect_attempt = 0
         self._open_socket()
 
     def stop(self) -> None:
         self._enabled = False
-        self._last_auth_refresh_mono = 0.0
+        self._last_auth_refresh_mono = None
         self._keepalive_timer.stop()
         self._handshake_timer.stop()
         self._reconnect_timer.stop()
@@ -524,7 +524,7 @@ class BreathingMonitor(QObject):
         self._keepalive_timer.stop()
         self._handshake_timer.stop()
         self._connected = False
-        self._last_rx_mono = 0.0
+        self._last_rx_mono = None
         ws = self._ws
         self._ws = None
         if ws is None:
@@ -573,7 +573,7 @@ class BreathingMonitor(QObject):
         self._reconnect_timer.stop()
         self._connected = True
         self._reconnect_attempt = 0
-        self._last_auth_refresh_mono = 0.0
+        self._last_auth_refresh_mono = None
         self._last_rx_mono = time.monotonic()
         self._keepalive_timer.start()
         req_id = self._next_request_id
@@ -615,7 +615,7 @@ class BreathingMonitor(QObject):
         if _looks_like_auth_error(err_text):
             now_mono = time.monotonic()
             can_refresh = (
-                self._last_auth_refresh_mono == 0.0
+                self._last_auth_refresh_mono is None
                 or (now_mono - self._last_auth_refresh_mono) >= AUTH_REFRESH_COOLDOWN_SEC
             )
             self._teardown_socket()
@@ -650,7 +650,7 @@ class BreathingMonitor(QObject):
     def _on_keepalive_tick(self) -> None:
         if not self._connected or self._ws is None:
             return
-        if self._last_rx_mono > 0.0 and (time.monotonic() - self._last_rx_mono) >= (
+        if self._last_rx_mono is not None and (time.monotonic() - self._last_rx_mono) >= (
             LIVENESS_TIMEOUT_SEC
         ):
             self._teardown_socket()

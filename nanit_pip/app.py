@@ -1133,9 +1133,12 @@ class NanitPipWindow(QWidget):
             )
 
     def _on_nanit_babies_lookup_failed(self) -> None:
-        if not self._quitting and self._need_cloud_camera_uid():
-            if not self._camera_lookup_retry_timer.isActive():
-                self._camera_lookup_retry_timer.start(CAMERA_LOOKUP_RETRY_MS)
+        if (
+            not self._quitting
+            and self._need_cloud_camera_uid()
+            and not self._camera_lookup_retry_timer.isActive()
+        ):
+            self._camera_lookup_retry_timer.start(CAMERA_LOOKUP_RETRY_MS)
 
     def _on_camera_lookup_retry(self) -> None:
         if not self._quitting and self._need_cloud_camera_uid():
