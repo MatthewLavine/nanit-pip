@@ -56,6 +56,9 @@ class VideoCanvas(QWidget):
         self._baby_name = ""
         self._sleep_text = ""
         self._sleep_dot_color = QColor(129, 140, 248)
+        self._breathing_text = ""
+        self._breathing_dot_color = QColor(34, 197, 94)
+        self._breathing_is_alert = False
         self._motion_age_text = ""
         self._sound_age_text = ""
 
@@ -156,6 +159,25 @@ class VideoCanvas(QWidget):
         if self._sleep_text != text or self._sleep_dot_color != color:
             self._sleep_text = text
             self._sleep_dot_color = color
+            self.update()
+
+    def set_breathing_badge(
+        self,
+        text: str,
+        dot_color: QColor | None = None,
+        *,
+        alert: bool = False,
+    ) -> None:
+        color = dot_color or QColor(34, 197, 94)
+        is_alert = bool(alert) and bool(text)
+        if (
+            self._breathing_text != text
+            or self._breathing_dot_color != color
+            or self._breathing_is_alert != is_alert
+        ):
+            self._breathing_text = text
+            self._breathing_dot_color = color
+            self._breathing_is_alert = is_alert
             self.update()
 
     def set_activity_badges(self, motion_text: str = "", sound_text: str = "") -> None:
@@ -343,7 +365,12 @@ class VideoCanvas(QWidget):
             sensor_rect = self._paint_sensor_badge(p, w_rect, left_edge)
             name_rect = self._paint_baby_name_badge(p, w_rect, status_rect, sensor_rect)
             sleep_rect = self._paint_sleep_badge(p, w_rect, status_rect, sensor_rect, name_rect)
-            self._paint_activity_badge(p, w_rect, status_rect, sleep_rect, sensor_rect, name_rect)
+            breathing_rect = self._paint_breathing_badge(
+                p, w_rect, status_rect, sleep_rect, sensor_rect, name_rect
+            )
+            self._paint_activity_badge(
+                p, w_rect, status_rect, sleep_rect, sensor_rect, name_rect, breathing_rect
+            )
 
         self._paint_outer_border(p, w_rect)
         p.end()
@@ -617,6 +644,96 @@ class VideoCanvas(QWidget):
         p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
         return pill
 
+    def _paint_breathing_badge(
+        self,
+        p: QPainter,
+        w_rect: QRectF,
+        status_rect: QRectF,
+        sleep_rect: QRectF,
+        sensor_rect: QRectF,
+        name_rect: QRectF | None = None,
+    ) -> QRectF:
+        if not self._breathing_text:
+            return QRectF()
+        name_box = name_rect if name_rect is not None else QRectF()
+        font = QFont()
+        font.setPointSize(9)
+        font.setBold(True)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        text_w = fm.horizontalAdvance(self._breathing_text)
+        dot_r = 3.5
+        pad_x = 8.0
+        gap = 6.0
+        pill_w = pad_x + dot_r * 2 + gap + text_w + pad_x
+        th = fm.height() + 8
+
+        row1_right_candidates = [w_rect.right() - 10.0]
+        if not sensor_rect.isNull():
+            row1_right_candidates.append(sensor_rect.left() - 8.0)
+        if not name_box.isNull():
+            row1_right_candidates.append(name_box.left() - 8.0)
+        row1_right_limit = min(row1_right_candidates)
+
+        if not sleep_rect.isNull():
+            on_row1 = sleep_rect.top() <= 14.0
+            same_row_limit = row1_right_limit if on_row1 else (w_rect.right() - 10.0)
+            if sleep_rect.right() + 6.0 + pill_w <= same_row_limit:
+                pill_x = sleep_rect.right() + 6.0
+                pill_y = sleep_rect.top()
+            else:
+                pill_x = 10.0
+                pill_y = sleep_rect.bottom() + 6.0
+        elif not status_rect.isNull():
+            if (
+                not self._status_is_warning
+                and status_rect.right() + 6.0 + pill_w <= row1_right_limit
+            ):
+                pill_x = status_rect.right() + 6.0
+                pill_y = status_rect.top()
+            else:
+                pill_x = 10.0
+                pill_y = status_rect.bottom() + 6.0
+        else:
+            pill_x = 10.0
+            pill_y = 8.0
+            if pill_x + pill_w > row1_right_limit:
+                top_bottoms = [r.bottom() for r in (name_box, sensor_rect) if not r.isNull()]
+                if top_bottoms:
+                    pill_y = max(top_bottoms) + 6.0
+
+        max_w = w_rect.right() - pill_x - 10.0
+        if max_w < dot_r * 2 + pad_x * 2 or pill_y + th > w_rect.bottom() - 8.0:
+            return QRectF()
+        pill_w = min(pill_w, max_w)
+        pill = QRectF(pill_x, pill_y, pill_w, th)
+
+        if self._breathing_is_alert:
+            p.setPen(QPen(QColor(248, 113, 113, 215), 1.25))
+            p.setBrush(QColor(127, 29, 29, 220))
+            text_color = QColor(254, 226, 226)
+        else:
+            p.setPen(QPen(QColor(148, 163, 184, 75), 1.0))
+            p.setBrush(QColor(15, 23, 42, 190))
+            text_color = QColor(226, 232, 240)
+        p.drawRoundedRect(pill, 6, 6)
+
+        dot_cx = pill.left() + pad_x + dot_r
+        dot_cy = pill.center().y()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._breathing_dot_color)
+        p.drawEllipse(QPointF(dot_cx, dot_cy), dot_r, dot_r)
+
+        text_left = dot_cx + dot_r + gap
+        text_avail = max(0.0, pill.right() - pad_x - text_left)
+        elided = fm.elidedText(
+            self._breathing_text, Qt.TextElideMode.ElideRight, int(text_avail) + 2
+        )
+        text_rect = QRectF(text_left, pill.top(), text_avail + 2, pill.height())
+        p.setPen(text_color)
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+        return pill
+
     def _draw_motion_icon(self, p: QPainter, cx: float, cy: float, color: QColor) -> None:
         p.save()
         p.setPen(Qt.PenStyle.NoPen)
@@ -666,6 +783,7 @@ class VideoCanvas(QWidget):
         sleep_rect: QRectF,
         sensor_rect: QRectF,
         name_rect: QRectF | None = None,
+        breathing_rect: QRectF | None = None,
     ) -> None:
         items: list[tuple[str, str, QColor]] = []
         if self._motion_age_text:
@@ -676,6 +794,7 @@ class VideoCanvas(QWidget):
             return
 
         name_box = name_rect if name_rect is not None else QRectF()
+        breathing_box = breathing_rect if breathing_rect is not None else QRectF()
         font = QFont()
         font.setPointSizeF(8.5)
         font.setBold(True)
@@ -700,7 +819,7 @@ class VideoCanvas(QWidget):
         pill_y = (sensor_rect.bottom() + 6.0) if not sensor_rect.isNull() else 8.0
 
         cand = QRectF(pill_x, pill_y, pill_w, th)
-        blockers = [r for r in (status_rect, name_box, sleep_rect) if not r.isNull()]
+        blockers = [r for r in (status_rect, name_box, sleep_rect, breathing_box) if not r.isNull()]
         for blocker in blockers:
             if cand.intersects(blocker.adjusted(-6.0, -4.0, 6.0, 4.0)):
                 pill_y = max(r.bottom() for r in blockers) + 6.0

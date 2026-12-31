@@ -23,6 +23,7 @@ Floating Picture-in-Picture viewer for Nanit baby monitor streams, built with Py
 - **Fast start & watchdog** — Low-probe RTMP startup, frozen-feed warning, and automatic reconnect.
 - **Live room sensors** — Polls `nanit-web` for temperature (°F/°C) and humidity as a corner badge.
 - **Asleep / awake timer** — Sign in to Nanit Cloud in Settings to display live `Asleep 42m` / `Awake 23m` duration overlays and a top-center baby name pill from Nanit's API.
+- **Live breathing rate** — Passively reads Nanit Breathing Wear (`STING`) updates over Nanit's camera WebSocket when signed in to Nanit Cloud, showing an auto-hiding `32 bpm` pill with green/amber/red status dot while a session is active (read-only convenience display; keep Nanit app alerts enabled).
 - **Subtle motion & sound indicators** — Auto-hiding corner recency pill and gentle border pulse for recent Nanit motion/sound events (from `nanit-web` and Nanit Cloud).
 - **System tray** — Toggle visibility instantly while keeping the stream warm.
 

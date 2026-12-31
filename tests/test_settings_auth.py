@@ -34,10 +34,11 @@ class SettingsAuthPreservationTests(unittest.TestCase):
         dlg = SettingsDialog(cfg)
         self.addCleanup(dlg.close)
 
-        # Simulate background SleepPoller token rotation & baby UID resolution while dialog is open
+        # Simulate background SleepPoller token rotation & UID resolution while dialog is open
         cfg.nanit_access_token = "access_v2"
         cfg.nanit_refresh_token = "refresh_v2"
         cfg.nanit_baby_uid = "baby_resolved"
+        cfg.nanit_camera_uid = "cam_resolved"
 
         # User edits an unrelated setting and clicks OK
         dlg.opacity_slider.setValue(80)
@@ -49,6 +50,7 @@ class SettingsAuthPreservationTests(unittest.TestCase):
         self.assertEqual(cfg.nanit_access_token, "access_v2")
         self.assertEqual(cfg.nanit_refresh_token, "refresh_v2")
         self.assertEqual(cfg.nanit_baby_uid, "baby_resolved")
+        self.assertEqual(cfg.nanit_camera_uid, "cam_resolved")
 
     def test_apply_to_config_preserves_background_auth_expiration(self) -> None:
         cfg = AppConfig(
@@ -77,16 +79,18 @@ class SettingsAuthPreservationTests(unittest.TestCase):
             nanit_access_token="access_v1",
             nanit_refresh_token="refresh_v1",
             nanit_baby_uid="baby_1",
+            nanit_camera_uid="cam_1",
         )
         dlg = SettingsDialog(cfg)
         self.addCleanup(dlg.close)
 
-        # Explicit Sign Out clears tokens and baby_uid
+        # Explicit Sign Out clears tokens and UIDs
         dlg._on_nanit_auth_clicked()
         dlg.apply_to_config(cfg)
         self.assertEqual(cfg.nanit_access_token, "")
         self.assertEqual(cfg.nanit_refresh_token, "")
         self.assertEqual(cfg.nanit_baby_uid, "")
+        self.assertEqual(cfg.nanit_camera_uid, "")
 
         # Sign Out followed by cancelled Sign In still applies the sign-out
         cancelled_login = mock.MagicMock()

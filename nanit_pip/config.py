@@ -131,6 +131,7 @@ class AppConfig:
     show_sensors: bool = True
     temperature_unit: str = "F"
     show_sleep_status: bool = True
+    show_breathing: bool = True
     show_activity_indicators: bool = True
     show_baby_name: bool = True
     baby_name: str = ""
@@ -138,6 +139,7 @@ class AppConfig:
     nanit_access_token: str = ""
     nanit_refresh_token: str = ""
     nanit_baby_uid: str = ""
+    nanit_camera_uid: str = ""
     crop: CropRect = field(default_factory=CropRect)
     always_on_top: bool = True
     on_all_desktops: bool = True
@@ -213,6 +215,7 @@ class AppConfig:
             show_sensors=_safe_bool(raw.get("show_sensors"), True),
             temperature_unit=temperature_unit,
             show_sleep_status=_safe_bool(raw.get("show_sleep_status"), True),
+            show_breathing=_safe_bool(raw.get("show_breathing"), True),
             show_activity_indicators=_safe_bool(raw.get("show_activity_indicators"), True),
             show_baby_name=_safe_bool(raw.get("show_baby_name"), True),
             baby_name=_safe_str(raw.get("baby_name")).strip(),
@@ -220,6 +223,7 @@ class AppConfig:
             nanit_access_token=access,
             nanit_refresh_token=refresh,
             nanit_baby_uid=_safe_str(raw.get("nanit_baby_uid")),
+            nanit_camera_uid=_safe_str(raw.get("nanit_camera_uid")),
             crop=crop,
             always_on_top=_safe_bool(raw.get("always_on_top"), True),
             on_all_desktops=_safe_bool(raw.get("on_all_desktops"), True),

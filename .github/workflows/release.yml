@@ -64,6 +64,7 @@ jobs:
             --add-data "assets/io.github.nanit_pip.svg:assets" \
             --hidden-import PySide6.QtSvg \
             --hidden-import PySide6.QtDBus \
+            --hidden-import PySide6.QtWebSockets \
             packaging/entrypoint.py
 
       - name: Smoke test Linux binary
@@ -140,6 +141,7 @@ jobs:
             --name nanit-pip `
             --add-data "assets/io.github.nanit_pip.svg;assets" `
             --hidden-import PySide6.QtSvg `
+            --hidden-import PySide6.QtWebSockets `
             packaging/entrypoint.py
 
       - name: Smoke test Windows executable
@@ -188,6 +190,7 @@ jobs:
             --osx-bundle-identifier io.github.nanit_pip \
             --add-data "assets/io.github.nanit_pip.svg:assets" \
             --hidden-import PySide6.QtSvg \
+            --hidden-import PySide6.QtWebSockets \
             packaging/entrypoint.py
 
       - name: Smoke test macOS binary
