@@ -516,11 +516,7 @@ class BreathingTests(unittest.TestCase):
         # Raw TCP server returning realistic HTTP 401/403 handshake rejections to Qt6 QWebSocket
         for response_bytes in (
             b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
-            (
-                b"HTTP/1.1 401 Unauthorized\r\n"
-                b"WWW-Authenticate: Bearer\r\n"
-                b"Content-Length: 0\r\n\r\n"
-            ),
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n",
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
         ):
             self._exercise_auth_handshake_rejection(response_bytes)
@@ -610,9 +606,9 @@ class BreathingTests(unittest.TestCase):
                     state["refresh_calls"] += 1
                     length = int(self.headers.get("Content-Length", "0"))
                     _ = self.rfile.read(length)
-                    body = json.dumps(
-                        {"access_token": "tok_v2", "refresh_token": "ref_v2"}
-                    ).encode("utf-8")
+                    body = json.dumps({"access_token": "tok_v2", "refresh_token": "ref_v2"}).encode(
+                        "utf-8"
+                    )
                     self._write_json(200, body)
                     return
                 self.send_response(404)

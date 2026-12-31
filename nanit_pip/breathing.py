@@ -348,9 +348,7 @@ def parse_ws_message(
             if field_num == 2 and wire_type == 0 and isinstance(value, int):
                 req_type = _to_int32(value)
             elif (
-                field_num == REQ_FIELD_STING_STATUS
-                and wire_type == 2
-                and isinstance(value, bytes)
+                field_num == REQ_FIELD_STING_STATUS and wire_type == 2 and isinstance(value, bytes)
             ):
                 sting_bytes = value
         if req_type == REQ_TYPE_PUT_STING_STATUS and sting_bytes is not None:
@@ -374,9 +372,7 @@ def parse_ws_message(
             elif field_num == 3 and wire_type == 0 and isinstance(value, int):
                 status_code = _to_int32(value)
             elif (
-                field_num == RESP_FIELD_STING_STATUS
-                and wire_type == 2
-                and isinstance(value, bytes)
+                field_num == RESP_FIELD_STING_STATUS and wire_type == 2 and isinstance(value, bytes)
             ):
                 sting_bytes = value
         if (
