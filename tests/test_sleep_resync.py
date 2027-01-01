@@ -26,7 +26,9 @@ from nanit_pip.sleep import (
     INITIAL_EVENTS_LIMIT,
     MAX_FAST_RESYNC_RETRIES,
     SLEEP_STATE_ASLEEP,
+    SLEEP_STATE_ATTENDED,
     SLEEP_STATE_AWAKE,
+    SLEEP_STATE_OUT_OF_BED,
     STALE_REPLY_AGE_SEC,
     SleepEvent,
     SleepPoller,
@@ -115,11 +117,15 @@ class SleepResyncTests(unittest.TestCase):
 
             def do_GET(self) -> None:
                 auth = self.headers.get("Authorization", "")
-                state["requests"].append(("GET", self.path.split("?", 1)[0]))
+                path = self.path.split("?", 1)[0]
+                state["requests"].append(("GET", path))
                 if state["require_v2"] and auth != "access_v2":
                     self._send_json(401, {"error": "Token expired"})
                     return
-                if self.path.startswith("/babies/baby_1/events"):
+                if path == "/babies/baby_1/events/last":
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                if path == "/babies/baby_1/events":
                     if state["events_raw"] is not None:
                         self._send_raw(200, state["events_raw"])
                         return
@@ -148,17 +154,23 @@ class SleepResyncTests(unittest.TestCase):
         statuses: list[SleepStatus | None] = []
         poller.status_updated.connect(statuses.append)
 
-        # 1. Initial sync hits /events and logs PUT_TO_SLEEP from last night
+        # 1. Initial sync hits /events (then /events/last) and logs PUT_TO_SLEEP from last night
         poller.configure(access_token="access_v1", refresh_token="refresh_v1", baby_uid="baby_1")
         self._wait_until(lambda: len(statuses) == 1)
-        self.assertEqual(state["requests"], [("GET", "/babies/baby_1/events")])
+        self.assertEqual(
+            state["requests"],
+            [("GET", "/babies/baby_1/events"), ("GET", "/babies/baby_1/events/last")],
+        )
         assert statuses[-1] is not None
         self.assertEqual(statuses[-1].event_uid, "e_put")
 
         # 2. Normal subsequent poll within gap threshold still uses lightweight /feed
         poller._poll_once()
         self._wait_until(lambda: len(statuses) == 2)
-        self.assertEqual(state["requests"][-1], ("GET", "/babies/baby_1/feed"))
+        self.assertEqual(
+            state["requests"][-2:],
+            [("GET", "/babies/baby_1/feed"), ("GET", "/babies/baby_1/events/last")],
+        )
 
         # 2b. A pre-suspend in-flight /feed failing on resume schedules a fast resync retry
         state["feed_status"] = 503
@@ -231,7 +243,10 @@ class SleepResyncTests(unittest.TestCase):
         state["events_status"] = 200
         poller._poll_once()
         self._wait_until(lambda: len(statuses) == 3)
-        self.assertEqual(state["requests"][-1], ("GET", "/babies/baby_1/events"))
+        self.assertEqual(
+            state["requests"][-2:],
+            [("GET", "/babies/baby_1/events"), ("GET", "/babies/baby_1/events/last")],
+        )
         self.assertEqual(poller._fast_resync_retries, 0)
         self.assertFalse(poller._resync_retry_timer.isActive())
         assert statuses[-1] is not None
@@ -390,7 +405,10 @@ class SleepResyncTests(unittest.TestCase):
         poller._last_sync_wall_ts = time.time() + 120.0
         poller._poll_once()
         self._wait_until(lambda: len(statuses) == 2)
-        self.assertEqual(state["paths"][-1], "/babies/baby_1/events")
+        self.assertEqual(
+            state["paths"][-2:],
+            ["/babies/baby_1/events", "/babies/baby_1/events/last"],
+        )
 
         # 2. Periodic full resync reconciles an event withdrawn > 1h ago
         state["events"] = [
@@ -400,7 +418,10 @@ class SleepResyncTests(unittest.TestCase):
         poller._last_full_events_wall_ts = time.time() - FULL_RESYNC_INTERVAL_SEC - 10.0
         poller._poll_once()
         self._wait_until(lambda: len(statuses) == 3)
-        self.assertEqual(state["paths"][-1], "/babies/baby_1/events")
+        self.assertEqual(
+            state["paths"][-2:],
+            ["/babies/baby_1/events", "/babies/baby_1/events/last"],
+        )
         assert statuses[-1] is not None
         self.assertEqual(statuses[-1].state, SLEEP_STATE_ASLEEP)
         self.assertEqual(statuses[-1].event_uid, "e_asleep")
@@ -411,12 +432,18 @@ class SleepResyncTests(unittest.TestCase):
         self.assertEqual(poller._active_kind, "feed")
         poller._active_started_wall_ts = pre_suspend_ts
         self._wait_until(lambda: len(statuses) == 4)
-        self.assertEqual(state["paths"][-1], "/babies/baby_1/feed")
+        self.assertEqual(
+            state["paths"][-2:],
+            ["/babies/baby_1/feed", "/babies/baby_1/events/last"],
+        )
         self.assertEqual(poller._last_sync_wall_ts, pre_suspend_ts)
 
         poller._poll_once()
         self._wait_until(lambda: len(statuses) == 5)
-        self.assertEqual(state["paths"][-1], "/babies/baby_1/events")
+        self.assertEqual(
+            state["paths"][-2:],
+            ["/babies/baby_1/events", "/babies/baby_1/events/last"],
+        )
 
     def test_stale_inflight_reply_is_aborted_on_wall_and_monotonic_age(self) -> None:
         now_ts = int(time.time())
@@ -491,7 +518,7 @@ class SleepResyncTests(unittest.TestCase):
             timer_start.assert_called_once_with()
         self.assertIsNot(poller._active_reply, in_flight)
         self._wait_until(lambda: len(statuses) == 2 and poller._active_reply is None)
-        self.assertEqual(paths[-1], "/babies/baby_1/events")
+        self.assertEqual(paths[-2:], ["/babies/baby_1/events", "/babies/baby_1/events/last"])
 
         # 2. Monotonic age past STALE_REPLY_AGE_SEC (even with fresh wall ts) -> aborted
         feed_started.clear()
@@ -505,7 +532,7 @@ class SleepResyncTests(unittest.TestCase):
         poller.poll_now()
         self.assertIsNot(poller._active_reply, in_flight2)
         self._wait_until(lambda: len(statuses) == 3 and poller._active_reply is None)
-        self.assertEqual(paths[-1], "/babies/baby_1/events")
+        self.assertEqual(paths[-2:], ["/babies/baby_1/events", "/babies/baby_1/events/last"])
 
         release_feed.set()
 
@@ -621,6 +648,295 @@ class SleepResyncTests(unittest.TestCase):
             win._resume_poll_timer.start(5000)
             win._stop_runtime_activity()
             self.assertFalse(win._resume_poll_timer.isActive())
+
+    def test_events_last_parent_intervention_provisional_and_transition(self) -> None:
+        now_ts = int(time.time())
+        t_removed = now_ts - 158 * 60
+        t_blip_in = now_ts - 31 * 60
+        t_blip_out = now_ts - 29 * 60
+        t_pi = float(now_ts - 8 * 60) - 0.316
+        t_put_sleep = t_pi - 19.5
+
+        state: dict[str, Any] = {
+            "events": [
+                {"uid": "r0", "key": "REMOVED", "time": t_removed},
+                {"uid": "b1", "key": "PUT_IN_BED", "time": t_blip_in},
+                {"uid": "b2", "key": "REMOVED", "time": t_blip_out},
+            ],
+            "feed": [
+                {"uid": "b1", "key": "PUT_IN_BED", "time": t_blip_in},
+                {"uid": "b2", "key": "REMOVED", "time": t_blip_out},
+            ],
+            "last_status": 200,
+            "last_body": {
+                "time": t_pi,
+                "key": "PARENT_INTERVENTION",
+                "updated_at": now_ts - 6 * 60,
+            },
+        }
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0]
+                if path == "/babies/baby_1/events":
+                    self._send_json(200, {"events": state["events"]})
+                    return
+                if path == "/babies/baby_1/feed":
+                    self._send_json(200, {"feed": state["feed"]})
+                    return
+                if path == "/babies/baby_1/events/last":
+                    code = int(state["last_status"])
+                    if code == 204:
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+                    self._send_json(code, state["last_body"])
+                    return
+                self._send_json(404, {"error": "Not found"})
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        poller = SleepPoller(interval_ms=60_000, base_url=f"http://127.0.0.1:{port}")
+        self.addCleanup(poller.stop)
+        statuses: list[SleepStatus | None] = []
+        poller.status_updated.connect(statuses.append)
+
+        # 1. Initial sync: /events has out-of-crib 2h 38m, /events/last has PARENT_INTERVENTION 8m
+        poller.configure(access_token="tok", refresh_token="ref", baby_uid="baby_1")
+        self._wait_until(lambda: len(statuses) == 1)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_ATTENDED)
+        self.assertEqual(statuses[-1].settled_state, SLEEP_STATE_OUT_OF_BED)
+        self.assertEqual(statuses[-1].format_badge(now_ts=float(now_ts)), "Attended 8m")
+
+        # 2. Transient 503 on /events/last with unchanged /feed preserves provisional Attended
+        state["last_status"] = 503
+        state["last_body"] = {"error": "upstream unavailable"}
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 2)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_ATTENDED)
+
+        # 3. /events/last transitions to PUT_TO_SLEEP (timestamp 19.5s before PARENT_INTERVENTION)
+        #    while /feed still has nothing new
+        state["last_status"] = 200
+        state["last_body"] = {
+            "time": t_put_sleep,
+            "key": "PUT_TO_SLEEP",
+            "updated_at": now_ts,
+        }
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 3)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_ATTENDED)
+        self.assertEqual(statuses[-1].settled_state, SLEEP_STATE_ASLEEP)
+        self.assertEqual(statuses[-1].since_ts, t_put_sleep)
+
+        # 4. /feed receives FELL_ASLEEP (earlier than prior cached PARENT_INTERVENTION) even if
+        #    /events/last transiently 503s -> stale cached last_event is cleared & Asleep wins
+        state["last_status"] = 200
+        state["last_body"] = {"time": t_pi, "key": "PARENT_INTERVENTION"}
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 4)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_ATTENDED)
+
+        state["feed"] = [{"uid": "f_asleep", "key": "FELL_ASLEEP", "time": t_put_sleep}]
+        state["last_status"] = 503
+        state["last_body"] = {"error": "upstream unavailable"}
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 5)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_ASLEEP)
+        self.assertEqual(statuses[-1].event_uid, "f_asleep")
+
+        # 5. HTTP 404 and 204 on /events/last each clear a non-None cached last_event cleanly
+        state["feed"] = [
+            {"uid": "b1", "key": "PUT_IN_BED", "time": t_blip_in},
+            {"uid": "b2", "key": "REMOVED", "time": t_blip_out},
+        ]
+        state["last_status"] = 200
+        state["last_body"] = {"time": t_pi, "key": "PARENT_INTERVENTION"}
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 6)
+        self.assertIsNotNone(poller._last_event)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_ATTENDED)
+
+        state["last_status"] = 404
+        state["last_body"] = {"error": "Not found"}
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 7)
+        self.assertIsNone(poller._last_event)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_OUT_OF_BED)
+
+        state["last_status"] = 200
+        state["last_body"] = {"time": t_pi, "key": "PARENT_INTERVENTION"}
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 8)
+        self.assertIsNotNone(poller._last_event)
+
+        state["last_status"] = 204
+        state["last_body"] = {}
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 9)
+        self.assertIsNone(poller._last_event)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_OUT_OF_BED)
+
+        # 6. HTTP 401 on /events/last never triggers token refresh loop or auth_expired
+        expired: list[str] = []
+        poller.auth_expired.connect(expired.append)
+        state["last_status"] = 401
+        state["last_body"] = {"error": "Unauthorized"}
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 10 and poller._active_reply is None)
+        self.assertEqual(expired, [])
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_OUT_OF_BED)
+
+        # 7. Withdrawing the newest /feed event clears an older cached _last_event (no resurrection)
+        state["feed"] = [
+            {"uid": "b1", "key": "PUT_IN_BED", "time": t_blip_in},
+            {"uid": "b2", "key": "REMOVED", "time": t_blip_out},
+            {"uid": "f_tmp", "key": "FELL_ASLEEP", "time": t_pi + 60.0},
+        ]
+        state["last_status"] = 200
+        state["last_body"] = {"time": t_pi, "key": "PARENT_INTERVENTION"}
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 11)
+        self.assertIsNotNone(poller._last_event)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_ASLEEP)
+
+        state["feed"] = [
+            {"uid": "b1", "key": "PUT_IN_BED", "time": t_blip_in},
+            {"uid": "b2", "key": "REMOVED", "time": t_blip_out},
+        ]
+        state["last_status"] = 503
+        state["last_body"] = {"error": "upstream unavailable"}
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == 12)
+        self.assertIsNone(poller._last_event)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_OUT_OF_BED)
+
+    def test_events_last_pending_refresh_and_unbridged_gap_handling(self) -> None:
+        now_ts = int(time.time())
+        last_started = threading.Event()
+        release_last = threading.Event()
+        motion_flood = [
+            {"uid": f"m_{i}", "key": "MOTION", "time": now_ts - 3600 + i * 30}
+            for i in range(INITIAL_EVENTS_LIMIT)
+        ]
+
+        state: dict[str, Any] = {
+            "events": [{"uid": "r0", "key": "REMOVED", "time": now_ts - 7200}],
+            "feed": [],
+            "last_status": 200,
+            "last_body": {"time": now_ts - 300, "key": "PARENT_INTERVENTION"},
+            "block_last": True,
+            "refresh_calls": 0,
+        }
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/tokens/refresh":
+                    state["refresh_calls"] += 1
+                    self._send_json(
+                        200,
+                        {"access_token": "tok_v2", "refresh_token": "ref_v2"},
+                    )
+                    return
+                self._send_json(404, {"error": "Not found"})
+
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0]
+                if path == "/babies/baby_1/events":
+                    self._send_json(200, {"events": state["events"]})
+                    return
+                if path == "/babies/baby_1/feed":
+                    self._send_json(200, {"feed": state["feed"]})
+                    return
+                if path == "/babies/baby_1/events/last":
+                    if state["block_last"]:
+                        last_started.set()
+                        release_last.wait(timeout=3.0)
+                    self._send_json(int(state["last_status"]), state["last_body"])
+                    return
+                self._send_json(404, {"error": "Not found"})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release_last.set)
+
+        poller = SleepPoller(interval_ms=60_000, base_url=f"http://127.0.0.1:{port}")
+        self.addCleanup(poller.stop)
+        statuses: list[SleepStatus | None] = []
+        tokens: list[tuple[str, str]] = []
+        poller.status_updated.connect(statuses.append)
+        poller.tokens_updated.connect(lambda a, r: tokens.append((a, r)))
+
+        # 1. Queuing request_token_refresh() while /events/last is in flight runs refresh right
+        #    after /events/last finishes (on 200)
+        poller.configure(access_token="tok_v1", refresh_token="ref_v1", baby_uid="baby_1")
+        self._wait_until(last_started.is_set)
+        poller.request_token_refresh()
+        self.assertTrue(poller._pending_token_refresh)
+        state["block_last"] = False
+        release_last.set()
+        self._wait_until(lambda: len(tokens) == 1 and poller._active_reply is None)
+        self.assertEqual(state["refresh_calls"], 1)
+        assert statuses[-1] is not None
+        self.assertEqual(statuses[-1].state, SLEEP_STATE_ATTENDED)
+
+        # 2. Unbridged gap with 503 on /events/last clears cached pre-gap _last_event
+        state["events"] = motion_flood
+        state["last_status"] = 503
+        state["last_body"] = {"error": "upstream unavailable"}
+        poller._last_sync_wall_ts = float(now_ts - 8 * 3600)
+        before_count = len(statuses)
+        poller._poll_once()
+        self._wait_until(lambda: len(statuses) == before_count + 1 and poller._active_reply is None)
+        self.assertIsNone(poller._last_event)
+        self.assertIsNone(statuses[-1])
 
 
 if __name__ == "__main__":

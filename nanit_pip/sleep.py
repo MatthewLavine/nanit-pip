@@ -57,7 +57,9 @@ _ATTENDED_STATE_BY_EVENT: dict[str, str] = {
     "VISIT_WOKE_UP": SLEEP_STATE_AWAKE,
 }
 
-_PLAIN_ATTENDED_KEYS = frozenset({"VISIT"})
+# Plain caregiver visit / real-time intervention events (e.g. from /events/last)
+# that provisionally display "Attended" until a settled state transition arrives.
+_PLAIN_ATTENDED_KEYS = frozenset({"VISIT", "PARENT_INTERVENTION"})
 
 _SLEEP_STATE_BY_EVENT: dict[str, str] = {
     **_SURE_STATE_BY_EVENT,
@@ -288,6 +290,42 @@ def parse_activity_events(
     return None if parsed is None else parsed[0]
 
 
+def parse_last_event(payload: bytes | str) -> SleepEvent | None:
+    """Parse Nanit GET /babies/{uid}/events/last JSON into a single SleepEvent."""
+    try:
+        text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+        data = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    if (
+        data.get("obsolete") is True
+        or data.get("deleted_at") is not None
+        or data.get("is_hidden") is True
+    ):
+        return None
+    key = _event_key(data.get("key"))
+    timestamp = _unix_seconds(data.get("time"))
+    if key is None or timestamp is None:
+        return None
+    detail_key = _event_key(data.get("internal_key")) or key
+    confidence = _confidence_value(data.get("confidence"))
+    raw_uid = data.get("uid")
+    if isinstance(raw_uid, str) and 0 < len(raw_uid) <= _MAX_UID_LENGTH:
+        uid = raw_uid
+    else:
+        uid = f"last:{detail_key}:{int(timestamp)}"
+    return SleepEvent(
+        uid=uid,
+        key=key,
+        detail_key=detail_key,
+        timestamp=timestamp,
+        confidence=confidence,
+    )
+
+
 @dataclass(frozen=True)
 class BabyInfo:
     """Metadata for one baby entry returned by Nanit GET /babies."""
@@ -407,9 +445,21 @@ def sleep_status_from_log(
     now_ts: float | None = None,
     settle_sec: float = ATTENDED_SETTLE_SEC,
     min_session_sec: float = MIN_SLEEP_SESSION_SEC,
+    last_event: SleepEvent | None = None,
 ) -> SleepStatus | None:
     """Compute the active SleepStatus, showing 'Attended' for unsure recent visits."""
-    items = tuple(log)
+    items = [ev for ev in log if is_trackable_sleep_event(ev)]
+    newest_log = max(items, key=_order_event, default=None)
+    if last_event is not None and is_trackable_sleep_event(last_event):
+        duplicate_uid = any(ev.uid == last_event.uid for ev in items)
+        same_event_subsec = (
+            newest_log is not None
+            and last_event.key == newest_log.key
+            and (last_event.timestamp - newest_log.timestamp) < 1.0
+        )
+        is_newer = newest_log is None or last_event.timestamp > newest_log.timestamp
+        if is_newer and not duplicate_uid and not same_event_subsec:
+            items.append(last_event)
     if not items:
         return None
     now = time.time() if now_ts is None else now_ts
@@ -648,12 +698,13 @@ class SleepPoller(QObject):
         self._name_only_lookup = False
         self._pending_token_refresh = False
         self._sleep_log: dict[str, SleepEvent] = {}
+        self._last_event: SleepEvent | None = None
         self._did_initial_events_fetch = False
         self._last_sync_wall_ts: float | None = None
         self._last_full_events_wall_ts: float | None = None
 
         self._active_reply: QNetworkReply | None = None
-        self._active_kind = ""  # "refresh" | "babies" | "events" | "feed"
+        self._active_kind = ""  # "refresh" | "babies" | "events" | "feed" | "last_event"
         self._active_feed_start: float | None = None
         self._active_started_wall_ts: float = 0.0
         self._active_started_mono: float = 0.0
@@ -663,9 +714,19 @@ class SleepPoller(QObject):
 
     def _reset_timeline_state(self) -> None:
         self._sleep_log = {}
+        self._last_event = None
         self._did_initial_events_fetch = False
         self._last_sync_wall_ts = None
         self._last_full_events_wall_ts = None
+
+    def _emit_sleep_status(self, now: float) -> None:
+        self.status_updated.emit(
+            sleep_status_from_log(
+                self._sleep_log.values(),
+                now_ts=now,
+                last_event=self._last_event,
+            )
+        )
 
     def configure(
         self,
@@ -935,6 +996,16 @@ class SleepPoller(QObject):
                 )
                 return
 
+            if kind == "last_event":
+                if status == 200 and reply.error() == QNetworkReply.NetworkError.NoError:
+                    self._last_event = parse_last_event(raw)
+                elif status in (204, 404):
+                    self._last_event = None
+                self._emit_sleep_status(time.time())
+                if self._pending_token_refresh:
+                    self._start_refresh()
+                return
+
             if status == 401:
                 if not self._retried_after_refresh and self._refresh_token:
                     self._retried_after_refresh = True
@@ -1008,24 +1079,35 @@ class SleepPoller(QObject):
                 and raw_count >= INITIAL_EVENTS_LIMIT
                 and (oldest_raw_ts is None or oldest_raw_ts > prev_sync_ts)
             )
+            prev_newest = max(self._sleep_log.values(), key=_order_event, default=None)
             base_log = {} if unbridged_gap else self._sleep_log
+            if unbridged_gap:
+                self._last_event = None
             self._sleep_log = update_sleep_log(
                 base_log,
                 events,
                 now=now,
                 complete_after=feed_start if kind == "feed" else None,
             )
+            new_newest = max(self._sleep_log.values(), key=_order_event, default=None)
+            if new_newest != prev_newest:
+                self._last_event = None
             self._last_sync_wall_ts = sync_ts
             self._fast_resync_retries = 0
             self._resync_retry_timer.stop()
             if kind == "events":
                 self._did_initial_events_fetch = True
                 self._last_full_events_wall_ts = sync_ts
-            self.status_updated.emit(sleep_status_from_log(self._sleep_log.values(), now_ts=now))
             motion_ts, sound_ts = extract_latest_activity(events)
             self.activity_updated.emit(motion_ts, sound_ts)
             if self._pending_token_refresh:
+                self._emit_sleep_status(now)
                 self._start_refresh()
+            elif self._baby_uid and self._timer.isActive():
+                safe_uid = quote(self._baby_uid, safe="")
+                self._start_get("last_event", f"{self._base_url}/babies/{safe_uid}/events/last")
+            else:
+                self._emit_sleep_status(now)
         finally:
             reply.deleteLater()
 
