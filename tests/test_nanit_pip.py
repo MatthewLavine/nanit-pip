@@ -62,6 +62,7 @@ from nanit_pip.sleep import (
     format_sleep_duration,
     parse_activity_events,
     parse_babies_payload,
+    parse_last_event,
     sleep_status_from_log,
     update_sleep_log,
 )
@@ -836,6 +837,167 @@ class NanitPipTests(unittest.TestCase):
         self.assertEqual(st_real.since_ts, base + 40 * 60)
         self.assertEqual(st_real.format_badge(now_ts=base + 60 * 60), "Out of crib 20m")
 
+        # 6. /events/last PARENT_INTERVENTION shows provisional "Attended" over out-of-crib
+        #    while Nanit classifies the crib visit, then settles back if no state event lands
+        pi_event = parse_last_event(
+            json.dumps(
+                {
+                    "time": base + 130 * 60 - 0.316,
+                    "key": "PARENT_INTERVENTION",
+                    "updated_at": base + 131 * 60 + 42,
+                }
+            )
+        )
+        assert pi_event is not None
+        self.assertEqual(pi_event.key, "PARENT_INTERVENTION")
+        st_pi = sleep_status_from_log(
+            ghost_log.values(),
+            now_ts=now_after_blips,
+            last_event=pi_event,
+        )
+        assert st_pi is not None
+        self.assertEqual(st_pi.state, SLEEP_STATE_ATTENDED)
+        self.assertEqual(st_pi.format_badge(now_ts=now_after_blips), "Attended 8m")
+        # Once settle window elapses without a transition, reverts to original out-of-crib anchor
+        settled_pi_now = pi_event.timestamp + ATTENDED_SETTLE_SEC + 60.0
+        self.assertEqual(st_pi.format_badge(now_ts=settled_pi_now), "Out of crib 1h 50m")
+
+        # 7. /events/last PUT_TO_SLEEP (even slightly earlier than prior PARENT_INTERVENTION)
+        #    holds "Attended" until settle, then promotes to "Asleep"; FELL_ASLEEP is immediately
+        #    "Asleep"; older/same-timestamp REMOVED does not undo blip-collapsing; MOTION ignored.
+        pts_last = parse_last_event(
+            json.dumps({"time": base + 129 * 60 + 41.184, "key": "PUT_TO_SLEEP"})
+        )
+        assert pts_last is not None
+        st_pts = sleep_status_from_log(
+            ghost_log.values(),
+            now_ts=base + 146 * 60,
+            last_event=pts_last,
+        )
+        assert st_pts is not None
+        self.assertEqual(st_pts.state, SLEEP_STATE_ATTENDED)
+        self.assertEqual(st_pts.settled_state, SLEEP_STATE_ASLEEP)
+        self.assertEqual(st_pts.format_badge(now_ts=base + 146 * 60), "Attended 16m")
+        self.assertEqual(st_pts.format_badge(now_ts=base + 150 * 60), "Asleep 20m")
+
+        asleep_last = parse_last_event(json.dumps({"time": base + 130 * 60, "key": "FELL_ASLEEP"}))
+        assert asleep_last is not None
+        st_asleep_last = sleep_status_from_log(
+            ghost_log.values(),
+            now_ts=base + 146 * 60,
+            last_event=asleep_last,
+        )
+        assert st_asleep_last is not None
+        self.assertEqual(st_asleep_last.state, SLEEP_STATE_ASLEEP)
+        self.assertEqual(st_asleep_last.format_badge(now_ts=base + 146 * 60), "Asleep 16m")
+
+        # Same-timestamp REMOVED from /events/last must NOT break blip collapsing
+        blip_rem_last = parse_last_event(json.dumps({"time": base + 82 * 60, "key": "REMOVED"}))
+        assert blip_rem_last is not None
+        st_keep_collapse = sleep_status_from_log(
+            ghost_log.values(),
+            now_ts=now_after_blips,
+            last_event=blip_rem_last,
+        )
+        assert st_keep_collapse is not None
+        self.assertEqual(st_keep_collapse.since_ts, base + 40 * 60)
+
+        # Sub-second float /events/last must NOT shadow integer-second low-confidence log entry,
+        # and matching uid must NOT duplicate or override richer log metadata
+        subsec_asleep = parse_last_event(json.dumps({"time": base + 0.412, "key": "FELL_ASLEEP"}))
+        assert subsec_asleep is not None
+        st_keep_lc = sleep_status_from_log(
+            lc_log.values(),
+            now_ts=base + 40 * 60,
+            last_event=subsec_asleep,
+        )
+        assert st_keep_lc is not None
+        self.assertEqual(st_keep_lc.state, SLEEP_STATE_ATTENDED)
+
+        same_uid_last = parse_last_event(
+            json.dumps(
+                {
+                    "uid": "lc1",
+                    "time": base + 5.0,
+                    "key": "FELL_ASLEEP",
+                    "internal_key": "FELL_ASLEEP",
+                    "confidence": 1.0,
+                }
+            )
+        )
+        assert same_uid_last is not None
+        self.assertEqual(same_uid_last.uid, "lc1")
+        self.assertEqual(same_uid_last.confidence, 1.0)
+        st_keep_uid = sleep_status_from_log(
+            lc_log.values(),
+            now_ts=base + 40 * 60,
+            last_event=same_uid_last,
+        )
+        assert st_keep_uid is not None
+        self.assertEqual(st_keep_uid.state, SLEEP_STATE_ATTENDED)
+
+        # Non-sleep /events/last (MOTION) is ignored; empty log still uses valid /events/last
+        motion_last = parse_last_event(json.dumps({"time": base + 135 * 60, "key": "MOTION"}))
+        assert motion_last is not None
+        st_ignore_motion = sleep_status_from_log(
+            ghost_log.values(),
+            now_ts=now_after_blips,
+            last_event=motion_last,
+        )
+        assert st_ignore_motion is not None
+        self.assertEqual(st_ignore_motion.state, SLEEP_STATE_OUT_OF_BED)
+
+        st_empty_pi = sleep_status_from_log([], now_ts=now_after_blips, last_event=pi_event)
+        assert st_empty_pi is not None
+        self.assertEqual(st_empty_pi.state, SLEEP_STATE_ATTENDED)
+        self.assertEqual(st_empty_pi.format_badge(now_ts=now_after_blips), "Attended 8m")
+        self.assertEqual(st_empty_pi.format_badge(now_ts=settled_pi_now), "")
+
+        # Explicit uid / internal_key / confidence parsing and invalid / filtered payloads
+        rich_last = parse_last_event(
+            json.dumps(
+                {
+                    "uid": "v_custom",
+                    "key": "VISIT",
+                    "internal_key": "VISIT_FELL_ASLEEP",
+                    "time": base + 10.0,
+                    "confidence": 0.95,
+                }
+            )
+        )
+        assert rich_last is not None
+        self.assertEqual(rich_last.uid, "v_custom")
+        self.assertEqual(rich_last.detail_key, "VISIT_FELL_ASLEEP")
+        self.assertEqual(rich_last.confidence, 0.95)
+
+        self.assertIsNone(parse_last_event("not-json"))
+        self.assertIsNone(parse_last_event("{}"))
+        self.assertIsNone(parse_last_event("[]"))
+        self.assertIsNone(parse_last_event(json.dumps({"time": True, "key": "VISIT"})))
+        self.assertIsNone(parse_last_event(json.dumps({"time": 1e13, "key": "VISIT"})))
+        self.assertIsNone(parse_last_event(json.dumps({"time": base, "key": "lowercase"})))
+        self.assertIsNone(
+            parse_last_event(
+                json.dumps({"time": base, "key": "PARENT_INTERVENTION", "obsolete": True})
+            )
+        )
+        self.assertIsNone(
+            parse_last_event(
+                json.dumps({"time": base, "key": "PARENT_INTERVENTION", "is_hidden": True})
+            )
+        )
+        self.assertIsNone(
+            parse_last_event(
+                json.dumps(
+                    {
+                        "time": base,
+                        "key": "PARENT_INTERVENTION",
+                        "deleted_at": "2026-01-01T00:00:00Z",
+                    }
+                )
+            )
+        )
+
     def _wait_until(self, predicate: Any, timeout_sec: float = 3.0) -> None:
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
@@ -898,13 +1060,17 @@ class NanitPipTests(unittest.TestCase):
 
             def do_GET(self) -> None:
                 auth = self.headers.get("Authorization", "")
-                if self.path == "/babies":
+                path = self.path.split("?", 1)[0]
+                if path == "/babies":
                     if auth != "access_v1":
                         self._send_json(401, {"error": "Unauthorized"})
                         return
                     self._send_json(200, {"babies": [{"uid": "baby_xyz", "name": "Sam"}]})
                     return
-                if self.path.startswith("/babies/baby_xyz/events"):
+                if path == "/babies/baby_xyz/events/last":
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                if path == "/babies/baby_xyz/events":
                     self._send_json(
                         200,
                         {
@@ -914,7 +1080,7 @@ class NanitPipTests(unittest.TestCase):
                         },
                     )
                     return
-                if self.path.startswith("/babies/baby_xyz/feed"):
+                if path == "/babies/baby_xyz/feed":
                     if state["events_401_once"] and auth == "access_v1":
                         self._send_json(401, {"error": "Token expired"})
                         return
@@ -1259,21 +1425,25 @@ class NanitPipTests(unittest.TestCase):
                 self.wfile.write(raw)
 
             def do_GET(self) -> None:
-                if self.path == "/babies":
+                path = self.path.split("?", 1)[0]
+                if path == "/babies":
                     state["babies_calls"] += 1
                     if state["babies_status"] != 200:
                         self._send_json(state["babies_status"], {"error": "server error"})
                         return
                     self._send_json(200, {"babies": state["babies"]})
                     return
-                if "/events" in self.path:
+                if path.endswith("/events/last"):
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                if path.endswith("/events"):
                     state["events_calls"] += 1
                     self._send_json(
                         200,
                         {"events": [{"uid": "e1", "key": "FELL_ASLEEP", "time": now_ts - 600}]},
                     )
                     return
-                if "/feed" in self.path:
+                if path.endswith("/feed"):
                     state["events_calls"] += 1
                     self._send_json(
                         200,
@@ -1463,7 +1633,11 @@ class NanitPipTests(unittest.TestCase):
 
             def do_GET(self) -> None:
                 auth = self.headers.get("Authorization", "")
-                if self.path.startswith("/babies/baby_1/events"):
+                path = self.path.split("?", 1)[0]
+                if path == "/babies/baby_1/events/last":
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                if path == "/babies/baby_1/events":
                     if auth != "access_v2":
                         self._send_json(401, {"error": "Expired"})
                         return

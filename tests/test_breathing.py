@@ -584,14 +584,19 @@ class BreathingTests(unittest.TestCase):
                     pass
 
             def do_GET(self) -> None:
-                if self.path == "/babies":
+                path = self.path.split("?", 1)[0]
+                if path == "/babies":
                     state["babies_started"].set()
                     state["release_babies"].wait(timeout=2.0)
                     status = int(state["babies_status"])
                     body = payload.encode("utf-8") if status == 200 else b"{}"
                     self._write_json(status, body)
                     return
-                if self.path.startswith("/babies/b1/events"):
+                if path == "/babies/b1/events/last":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if path == "/babies/b1/events":
                     state["events_calls"] += 1
                     state["events_started"].set()
                     state["release_events"].wait(timeout=2.0)
