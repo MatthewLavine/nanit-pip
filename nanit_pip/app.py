@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import math
+import os
+import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QEvent, QPointF, QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import (
@@ -33,6 +37,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QMenu,
+    QMessageBox,
     QPushButton,
     QSlider,
     QSystemTrayIcon,
@@ -212,6 +217,81 @@ def _clamp_position_to_screens(
     return (cx, cy)
 
 
+def build_restart_command(
+    *,
+    demo_mode: bool = False,
+    executable: str | None = None,
+    frozen: bool | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Build argv for relaunching Nanit PiP across source, PyInstaller, and AppImage runs."""
+    exe = sys.executable if executable is None else executable
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
+    env = os.environ if environ is None else environ
+    forwarded = ["--demo"] if demo_mode else []
+
+    appimage = env.get("APPIMAGE", "").strip()
+    appdir = env.get("APPDIR", "").strip()
+    if is_frozen and appimage and appdir and Path(appimage).is_file():
+        try:
+            if Path(exe).resolve().is_relative_to(Path(appdir).resolve()):
+                return [appimage, *forwarded]
+        except OSError:
+            pass
+    if is_frozen:
+        return [exe, *forwarded]
+    return [exe, "-m", "nanit_pip", *forwarded]
+
+
+def _restart_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    frozen: bool | None = None,
+) -> dict[str, str]:
+    env = dict(os.environ if environ is None else environ)
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
+    if is_frozen:
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        if "LD_LIBRARY_PATH_ORIG" in env:
+            env["LD_LIBRARY_PATH"] = env.pop("LD_LIBRARY_PATH_ORIG")
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
+def spawn_restarted_process(
+    *,
+    demo_mode: bool = False,
+    executable: str | None = None,
+    frozen: bool | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Launch a detached replacement Nanit PiP process."""
+    cmd = build_restart_command(
+        demo_mode=demo_mode,
+        executable=executable,
+        frozen=frozen,
+        environ=environ,
+    )
+    if not cmd or not cmd[0]:
+        raise OSError("Cannot determine executable path for restart.")
+    env = _restart_env(environ, frozen=frozen)
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "close_fds": True,
+        "env": env,
+    }
+    if os.name == "nt":
+        kwargs["stdout"] = subprocess.DEVNULL
+        kwargs["stderr"] = subprocess.DEVNULL
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        kwargs["creationflags"] = detached | new_group
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
 class NanitPipWindow(QWidget):
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -233,6 +313,7 @@ class NanitPipWindow(QWidget):
         self._pending_position_restore = True
         self._armed_initial_placement = False
         self._quitting = False
+        self._restarting = False
         self._player_signals_connected = False
         self._app_signals_connected = False
         self._blur_enabled = False
@@ -519,6 +600,10 @@ class NanitPipWindow(QWidget):
         menu.addAction(act_about)
 
         menu.addSeparator()
+
+        self._act_restart = QAction("Restart", self)
+        self._act_restart.triggered.connect(self._restart_app)
+        menu.addAction(self._act_restart)
 
         act_quit = QAction("Quit", self)
         act_quit.triggered.connect(self._quit_app)
@@ -820,14 +905,16 @@ class NanitPipWindow(QWidget):
         reconnecting.
         """
         old = self._player
-        try:
-            old.errorOccurred.disconnect(self._on_player_error)
-        except RuntimeError:
-            pass
-        try:
-            old.mediaStatusChanged.disconnect(self._on_media_status)
-        except RuntimeError:
-            pass
+        if self._player_signals_connected:
+            self._player_signals_connected = False
+            try:
+                old.errorOccurred.disconnect(self._on_player_error)
+            except RuntimeError:
+                pass
+            try:
+                old.mediaStatusChanged.disconnect(self._on_media_status)
+            except RuntimeError:
+                pass
         old.stop()
         old.setSource(QUrl())
         old.setVideoSink(None)  # type: ignore[arg-type]
@@ -1523,7 +1610,7 @@ class NanitPipWindow(QWidget):
         dlg = AboutDialog(self.windowIcon(), self)
         dlg.exec()
 
-    def _show_context_menu(self, global_pos: QPointF) -> None:
+    def _build_context_menu(self) -> QMenu:
         menu = QMenu(self)
 
         act_top = menu.addAction("Display Over Other Windows")
@@ -1597,10 +1684,20 @@ class NanitPipWindow(QWidget):
             act_hide = menu.addAction("Hide to Tray")
             act_hide.triggered.connect(self._hide_to_tray)
 
+        act_restart = menu.addAction("Restart")
+        act_restart.triggered.connect(self._restart_app)
+
         act_quit = menu.addAction("Quit")
         act_quit.triggered.connect(self._quit_app)
 
-        menu.exec(global_pos.toPoint())
+        return menu
+
+    def _show_context_menu(self, global_pos: QPointF) -> None:
+        menu = self._build_context_menu()
+        try:
+            menu.exec(global_pos.toPoint())
+        finally:
+            menu.deleteLater()
 
     def _set_lock_aspect_ratio(self, enabled: bool) -> None:
         self._config.lock_aspect_ratio = bool(enabled)
@@ -1806,19 +1903,43 @@ class NanitPipWindow(QWidget):
 
     def _on_commit_data_request(self, _manager: object) -> None:
         self._quitting = True
+        self._restarting = False
         self._stop_runtime_activity()
 
     def _on_app_about_to_quit(self) -> None:
         self._quitting = True
+        self._restarting = False
         self._stop_runtime_activity()
         cleanup_pending_scripts()
         if self._tray is not None:
             self._tray.hide()
 
+    def _restart_app(self) -> None:
+        if self._quitting:
+            return
+        self._restarting = True
+        self._quit_app()
+
+    def _recover_from_restart_failure(self, exc: OSError) -> None:
+        self._quitting = False
+        self._restarting = False
+        if self._tray is not None:
+            self._tray.show()
+        self._last_overlay_tick_wall_ts = time.time()
+        self._sleep_tick_timer.start()
+        self._watchdog_timer.start()
+        self.start_feed()
+        if not self.isVisible():
+            self._show_from_tray()
+        print(f"{APP_NAME}: failed to restart: {exc}", file=sys.stderr)
+        QMessageBox.warning(self, APP_NAME, f"Could not restart {APP_NAME}:\n{exc}")
+
     def _quit_app(self) -> None:
         if self._quitting:
             return
         self._quitting = True
+        if self._resize_save_timer.isActive():
+            self._persist_window_size()
         self._stop_runtime_activity()
         if self._kwin_available and self.isVisible() and not self._canvas.is_crop_mode():
             self._capture_window_position()
@@ -1832,6 +1953,13 @@ class NanitPipWindow(QWidget):
         cleanup_pending_scripts()
         if self._tray is not None:
             self._tray.hide()
+        if self._restarting:
+            self._restarting = False
+            try:
+                spawn_restarted_process(demo_mode=self._config.demo_mode)
+            except OSError as exc:
+                self._recover_from_restart_failure(exc)
+                return
         self.hide()
         app = QApplication.instance()
         if self._app_signals_connected and isinstance(app, QGuiApplication):
